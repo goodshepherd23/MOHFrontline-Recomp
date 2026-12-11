@@ -135,18 +135,20 @@ static int find_data(void) {
 }
 
 /* module\.kit-build holds the build version setup built for (kit\build-version.txt). Kit updates
- * that do not change the build keep it, so they do not cost a rebuild. game\.data-patch-1 is
+ * that do not change the build keep it, so they do not cost a rebuild. game\.data-patch-2 is
  * written by setup's game-data fixes step (kit\patch_data.py, v0.2.6); without it setup runs
  * once more, which skips the extraction and the build and takes a few seconds. */
-static int built_for_this_kit(void) {
+static int game_built(void) {
     wchar_t p[PATHMAX], want[64] = L"", have[64] = L"";
     swprintf(p, PATHMAX, L"%ls\\kit\\build-version.txt", root);
     if (!read_line(p, want, 64) || !want[0]) wcscpy(want, KIT_VERSION);
     path(p, L"module\\.kit-build");
     if (!read_line(p, have, 64) || wcscmp(have, want)) return 0;
     return exists(L"module\\gGMFE69_recomp.dll") && exists(L"game\\sys\\main.dol") &&
-           exists(L"game\\files\\Moh2RelGC.elf") && exists(L"game\\.data-patch-1");
+           exists(L"game\\files\\Moh2RelGC.elf");
 }
+
+static int built_for_this_kit(void) { return game_built() && exists(L"game\\.data-patch-2"); }
 
 static int run_setup(const wchar_t *extra) {
     static wchar_t cmd[3 * PATHMAX];
@@ -189,11 +191,14 @@ static void add_missing_defaults(const wchar_t *src, const wchar_t *dst) {
 /* ------------------------------------------------------------------ settings window */
 
 enum { ID_RES = 100, ID_BACKEND, ID_FULLSCREEN, ID_WIDE, ID_FPS, ID_SKIP, ID_PLAY, ID_QUIT, ID_DISC,
-       ID_REBUILD, ID_OPEN, ID_RESETPAD, ID_AUDIO, ID_MOUSE, ID_SOUND };
+       ID_REBUILD, ID_OPEN, ID_RESETPAD, ID_AUDIO, ID_MOUSE, ID_SOUND, ID_UNLOCK, ID_INVINCIBLE, ID_AMMO };
 enum { CHOICE_QUIT, CHOICE_PLAY, CHOICE_DISC, CHOICE_REBUILD };
 
-static const wchar_t *res_values[] = { L"640x528", L"1280x1056", L"1920x1584", L"2560x2112" };
-static const wchar_t *res_names[] = { L"Native (640 x 528), fastest", L"2x: sharp on a 1080p screen", L"3x: sharp on 1440p", L"4x: sharp on 4K (needs a strong GPU)" };
+static const wchar_t *res_values[] = { L"640x528", L"1280x1056", L"1920x1584", L"2560x2112",
+    L"3200x2640", L"3840x3168", L"4480x3696", L"5120x4224" };   /* all that the in-game screen offers */
+#define RES_COUNT ((int)(sizeof res_values / sizeof *res_values))
+static const wchar_t *res_names[] = { L"Native (640 x 528), fastest", L"2x: sharp on a 1080p screen", L"3x: sharp on 1440p", L"4x: sharp on 4K (needs a strong GPU)",
+    L"5x", L"6x", L"7x", L"8x (needs a very strong GPU)" };
 static const wchar_t *backend_values[] = { L"D3D11", L"Vulkan", L"OpenGL" };
 static const wchar_t *backend_names[] = { L"Direct3D 11 (recommended)", L"Vulkan", L"OpenGL" };
 /* v0.2.6: sound output. "standard" is Dolphin's Cubeb output, as before. The other two play the
@@ -244,7 +249,7 @@ static int sound_choice(void) {
 static void load_settings(HWND w) {
     wchar_t v[64];
     ini_get(cfg_ini, L"Video", L"resolution", L"640x528", v, 64);
-    int r = 0; for (int i = 0; i < 4; i++) if (!_wcsicmp(v, res_values[i])) r = i;
+    int r = 0; for (int i = 0; i < RES_COUNT; i++) if (!_wcsicmp(v, res_values[i])) r = i;
     SendDlgItemMessageW(w, ID_RES, CB_SETCURSEL, r, 0);
     ini_get(cfg_ini, L"Video", L"backend", L"D3D11", v, 64);
     int b = 0; for (int i = 0; i < 3; i++) if (!_wcsicmp(v, backend_values[i])) b = i;
@@ -259,6 +264,9 @@ static void load_settings(HWND w) {
     SendDlgItemMessageW(w, ID_SOUND, CB_SETCURSEL, sound_choice(), 0);
     SendDlgItemMessageW(w, ID_MOUSE, TBM_SETRANGE, TRUE, MAKELPARAM(1, 10));
     SendDlgItemMessageW(w, ID_MOUSE, TBM_SETPOS, TRUE, mouse_sensitivity());
+    check(w, ID_UNLOCK, ini_bool(launcher_ini, L"Cheats", L"UnlockAll", 1));
+    check(w, ID_INVINCIBLE, ini_bool(launcher_ini, L"Cheats", L"Invincible", 1));
+    check(w, ID_AMMO, ini_bool(launcher_ini, L"Cheats", L"InfiniteAmmo", 1));
 }
 
 static void save_settings(HWND w) {
@@ -277,6 +285,9 @@ static void save_settings(HWND w) {
     WritePrivateProfileStringW(L"Launcher", L"Sound", sound_values[snd < 0 || snd >= SOUND_COUNT ? 0 : snd], launcher_ini);
     wchar_t sens[8]; swprintf(sens, 8, L"%d", (int)SendDlgItemMessageW(w, ID_MOUSE, TBM_GETPOS, 0, 0));
     WritePrivateProfileStringW(L"Launcher", L"MouseSensitivity", sens, launcher_ini);
+    WritePrivateProfileStringW(L"Cheats", L"UnlockAll", checked(w, ID_UNLOCK) ? L"true" : L"false", launcher_ini);
+    WritePrivateProfileStringW(L"Cheats", L"Invincible", checked(w, ID_INVINCIBLE) ? L"true" : L"false", launcher_ini);
+    WritePrivateProfileStringW(L"Cheats", L"InfiniteAmmo", checked(w, ID_AMMO) ? L"true" : L"false", launcher_ini);
 }
 
 /* Mouse look. Dolphin's `RelativeMouse` input is the mouse movement since the previous controller
@@ -404,7 +415,7 @@ static int settings_window(void) {
     wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     RegisterClassW(&wc);
 
-    RECT r = { 0, 0, S(460), S(460) };
+    RECT r = { 0, 0, S(460), S(538) };
     AdjustWindowRect(&r, WS_CAPTION | WS_SYSMENU, FALSE);
     int ww = r.right - r.left, wh = r.bottom - r.top;
     HWND w = CreateWindowExW(0, wc.lpszClassName, TITLE, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -419,7 +430,7 @@ static int settings_window(void) {
     add(w, L"BUTTON", L"Video and sound", BS_GROUPBOX, 12, 44, 436, 226, -1);
     add(w, L"STATIC", L"Resolution:", 0, 28, 72, 110, 20, -1);
     HWND res = add(w, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 140, 68, 292, 200, ID_RES);
-    for (int i = 0; i < 4; i++) SendMessageW(res, CB_ADDSTRING, 0, (LPARAM)res_names[i]);
+    for (int i = 0; i < RES_COUNT; i++) SendMessageW(res, CB_ADDSTRING, 0, (LPARAM)res_names[i]);
     add(w, L"STATIC", L"Graphics:", 0, 28, 106, 110, 20, -1);
     HWND be = add(w, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 140, 102, 292, 200, ID_BACKEND);
     for (int i = 0; i < 3; i++) SendMessageW(be, CB_ADDSTRING, 0, (LPARAM)backend_names[i]);
@@ -438,12 +449,19 @@ static int settings_window(void) {
     add(w, L"STATIC", L"Mouse sensitivity:", 0, 28, 342, 110, 20, -1);
     add(w, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, 140, 336, 292, 30, ID_MOUSE);
 
+    /* Cheats: done in the recompiled game (kit\inject.txt), passed as MOHF_* variables in play(). */
+    add(w, L"BUTTON", L"Cheats", BS_GROUPBOX, 12, 382, 436, 74, -1);
+    add(w, L"BUTTON", L"Unlock everything (all secret codes, levels, medals, movies)",
+        BS_AUTOCHECKBOX | WS_TABSTOP, 28, 400, 412, 22, ID_UNLOCK);
+    add(w, L"BUTTON", L"Invincibility", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 424, 180, 22, ID_INVINCIBLE);
+    add(w, L"BUTTON", L"Infinite ammo", BS_AUTOCHECKBOX | WS_TABSTOP, 220, 424, 200, 22, ID_AMMO);
+
     add(w, L"BUTTON", L"Don't show this window (hold Shift when starting to see it again)", BS_AUTOCHECKBOX | WS_TABSTOP,
-        16, 382, 430, 22, ID_SKIP);
-    add(w, L"BUTTON", L"Change disc...", BS_PUSHBUTTON | WS_TABSTOP, 12, 418, 100, 30, ID_DISC);
-    add(w, L"BUTTON", L"Rebuild...", BS_PUSHBUTTON | WS_TABSTOP, 118, 418, 84, 30, ID_REBUILD);
-    add(w, L"BUTTON", L"Quit", BS_PUSHBUTTON | WS_TABSTOP, 268, 418, 84, 30, ID_QUIT);
-    HWND play = add(w, L"BUTTON", L"Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 358, 418, 90, 30, ID_PLAY);
+        16, 460, 430, 22, ID_SKIP);
+    add(w, L"BUTTON", L"Change disc...", BS_PUSHBUTTON | WS_TABSTOP, 12, 496, 100, 30, ID_DISC);
+    add(w, L"BUTTON", L"Rebuild...", BS_PUSHBUTTON | WS_TABSTOP, 118, 496, 84, 30, ID_REBUILD);
+    add(w, L"BUTTON", L"Quit", BS_PUSHBUTTON | WS_TABSTOP, 268, 496, 84, 30, ID_QUIT);
+    HWND play = add(w, L"BUTTON", L"Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 358, 496, 90, 30, ID_PLAY);
 
     load_settings(w);
     ShowWindow(w, SW_SHOWNORMAL);
@@ -566,6 +584,11 @@ static int play(const wchar_t *args) {
         WritePrivateProfileStringW(L"Settings", L"wideScreenHack", L"False", gfx_ini);
         SetEnvironmentVariableW(L"MOHF_WIDESCREEN", wide ? L"1" : NULL);
     }
+    /* Cheats (kit\inject.txt): the game's own unlock-everything, and its debug god mode and
+     * no-clip-decrement flags, like the Action Replay codes. */
+    SetEnvironmentVariableW(L"MOHF_UNLOCK_ALL", ini_bool(launcher_ini, L"Cheats", L"UnlockAll", 1) ? L"1" : NULL);
+    SetEnvironmentVariableW(L"MOHF_INVINCIBLE", ini_bool(launcher_ini, L"Cheats", L"Invincible", 1) ? L"1" : NULL);
+    SetEnvironmentVariableW(L"MOHF_INFINITE_AMMO", ini_bool(launcher_ini, L"Cheats", L"InfiniteAmmo", 1) ? L"1" : NULL);
     BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, dir, &si, &pi);
     if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
     if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
@@ -634,7 +657,7 @@ int WINAPI wWinMain(HINSTANCE a, HINSTANCE b, PWSTR args, int show) {
         }
         shift = 1;   /* back to the window after a disc change or rebuild */
     }
-    if (!built_for_this_kit()) { fail(L"The game is not built yet. Choose your disc with Change disc."); return 1; }
+    if (!game_built()) { fail(L"The game is not built yet. Choose your disc with Change disc."); return 1; }
     apply_mouse_look(mouse_sensitivity());
     prefer_fast_gpu();
     /* v0.2.4: run the audio DSP on the CPU thread. Dolphin used to choose a separate DSP thread

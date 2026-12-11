@@ -26,8 +26,20 @@ Fix 1 -- Gerritt waits for the player (Operation Rapunzel, issue #7)
   StopBuddyPlayerCheck(0) removes this object's one pending check (BSSchedule::Unregister(BSObject)),
   so at most one is ever registered for him; the checks are one-shot. Everything else in his script
   (the balcony, the objectives check, the jump) is unchanged.
+
+Fix 2 -- "EXIT TO DESKTOP" in the pause menu
+  PauseScr.scr (the same 14719-byte file in all 27 DATA\\<n>\\<n_m>\\level.viv). Adds a third entry to
+  CONTINUE / QUIT. It opens the game's own "Abort Mission?" YES/NO box; YES then sends UI message
+  0x7F01, which kit\\inject.txt turns into closing the game window. See patch_pause_screen below.
+
+Fix 3 -- "ADVANCED VIDEO" in the Options screen
+  Options_Main.SCR in DATA\\SHELL\\shell.viv gets a seventh entry and a settings panel. The panel only
+  forwards the buttons as UI message 0x7F02; kit\\inject.txt fills in its text and the runtime
+  (MOHF_VideoMenu) holds the settings. See patch_options_screen below.
+
+Unlike fix 1, fixes 2 and 3 are checked and undone per archive member, so they stack with other fixes.
 """
-import hashlib, os, shutil, struct, sys
+import glob, hashlib, os, shutil, struct, sys, time
 
 # ------------------------------------------------------------------ BSScript bytecode
 OP_JMP, OP_PUSH, OP_POP, OP_BREAK, OP_NEXTSTATE, OP_BIF = 1, 17, 18, 22, 23, 26
@@ -129,6 +141,267 @@ def viv_write(hs, ents, align=64):
     return bytes(out)
 
 
+# ------------------------------------------------------------------ menu screens (EA "Siren" .scr)
+# Big-endian. Header: control count/offset, object count/offset. A control is {data, nSubs, subs,
+# nEvents, events}; its data block doubles as its script variables. Scripts address the blocks of the
+# other controls by their distance from their own, so the new control can sit at the end of the file.
+EXIT_LABEL, EXIT_MESSAGE = b'EXIT TO DESKTOP', 0x7F01
+QUIT_X, EXIT_X = 222.0, 346.0               # CONTINUE is at x 37; QUIT was at 511 (640 wide, left-aligned)
+C1, C2, C3, C5 = 0xbfc, 0xcd4, 0xd98, 0xed4  # data of: menu, CONTINUE, QUIT, the YES/NO box
+SET_TEXT, SET_COLOR, PULSE, STOP_PULSE = 0x1972, 0x1993, 0x19c9, 0x1a02    # the file's own subroutines
+SEL, PREV, PLAYERS = 0x74, 0x78, 0x80        # menu variables
+
+
+class Siren:
+    """Assembles Siren UI bytecode at a fixed file offset. Variables are addressed relative to a
+    control pointer already on the stack; `base` is how many slots below the top that pointer is."""
+    def __init__(self, org): self.org, self.b, self.labels, self.fix = org, bytearray(), {}, []
+    def raw(self, *ops): self.b += bytes(ops); return self
+    def push(self, v): self.b += b'\x10' + struct.pack('>I', v & 0xffffffff); return self
+    def pick(self, n): return self.push(-n).raw(0x1a)
+    def var(self, op, off, base): self.b += bytes([op]) + struct.pack('>Ih', off & 0xffffffff, -base); return self
+    def load(self, off, base): return self.var(0x55, off, base)
+    def store(self, off, base): return self.var(0x56, off, base)     # base counted with the value on top
+    def lea(self, off, base): return self.var(0x57, off, base)
+    def label(self, n): self.labels[n] = self.org + len(self.b); return self
+    def jump(self, op, to): self.fix.append((len(self.b) + 1, to)); self.b += b'\x10' + bytes(4) + bytes([op]); return self
+    def jz(self, to): return self.jump(0x3f, to)
+    def jmp(self, to): return self.jump(0x40, to)
+    def call(self, to, pops): self.b += b'\x43' + struct.pack('>I', to) + b'\x42' * pops; return self
+    def native(self, msg, *args):            # send a message to the game
+        self.raw(0x41).push(msg)
+        for a in args: self.push(a)
+        return self.push(len(args)).raw(0x0b, *[0x42] * (len(args) + 1))
+    def color(self, item, c): return self.raw(0x41).push(c).push(c).push(c).push(0xc8).lea(item, 7).call(SET_COLOR, 6)
+    def item(self, sub, item): return self.raw(0x41).lea(item, 3).call(sub, 2)
+    def if_pressed(self, to): return self.pick(3).raw(0x11, 0, 0, 0, 0, 0x3a).jz(to)
+    def done(self):
+        for at, to in self.fix:
+            to = self.labels.get(to, to); self.b[at:at + 4] = struct.pack('>i', to - (self.org + at + 5))
+        return bytes(self.b)
+
+
+RET, EQ, NE, GT, LT, LE = 0x44, 0x36, 0x37, 0x34, 0x35, 0x33
+
+
+def u32s(*v): return struct.pack('>%dI' % len(v), *[x & 0xffffffff for x in v])
+
+
+class Screen:
+    """A .scr file being changed: edits in place, everything new at the end."""
+    def __init__(self, d): self.b = bytearray(d)
+    def put(self, off, b): self.b[off:off + len(b)] = b
+    def add(self, b):
+        self.b.extend(bytes(-len(self.b) % 4)); at = len(self.b); self.b.extend(b); return at
+    def code(self, build):
+        self.b.extend(bytes(-len(self.b) % 4)); a = Siren(len(self.b)); build(a); return self.add(a.done())
+
+
+def patch_pause_screen(d):
+    orig, s = d, Screen(d); put, add, code = s.put, s.add, s.code
+
+    # --- the new control: a copy of QUIT (0xc4 bytes) with its own text buffer
+    new = add(orig[C3:C3 + 0xc4]); rel = new - C1
+    put(C3 + 8, struct.pack('>f', QUIT_X)); put(new + 8, struct.pack('>f', EXIT_X))
+    label, size = EXIT_LABEL + b'\0', len(EXIT_LABEL) + 1
+    OBJ = 0x16bc                                              # objects 8 and 9 are empty and unused
+    put(OBJ + 8 * 12, u32s(1, size - 1, add(label))); put(OBJ + 9 * 12, u32s(1, size, add(bytes(size))))
+    put(new + 0x74, u32s(OBJ + 9 * 12 - (new + 0x74)))
+    aux = add(u32s(0xffffffff, 0, new, 0, new)); put(new + 0x64, u32s(aux, aux + 12, aux + 4))
+    sub = add(u32s(new + 0x70, 1, add(u32s(0x00070000, new + 0x74))))
+    record = u32s(new, 1, add(u32s(sub)), 2, add(u32s(0x8000fffb, 0x1910, 0x8000fffc, 0x1950)))
+
+    # --- menu script
+    items = (C2 - C1, C3 - C1, rel)
+    def init(a):                                              # 0x1aa5, plus the third label
+        a.raw(*orig[0x1aa5:0x1af2]).raw(0x41).push(8).raw(0x6f).lea(rel, 4).call(SET_TEXT, 3)
+        a.raw(*orig[0x1af2:0x1b00])
+    def dim(a):                                               # 0x1c6e: color one item by index
+        a.pick(7).push(2).raw(EQ).jz(0x1c6e).raw(0x41)
+        for _ in range(4): a.pick(7)
+        a.lea(rel, 7).call(SET_COLOR, 6).raw(RET)
+    def refresh(a):                                           # 0x1cf2: clamp, then highlight
+        a.load(SEL, 2).push(2).raw(GT).jz('lo').push(2).store(SEL, 3)
+        a.label('lo').load(SEL, 2).push(0).raw(LT).jz('ok').push(0).store(SEL, 3)
+        a.label('ok').load(SEL, 2).load(PREV, 3).raw(NE).jz('end')
+        for i, it in enumerate(items):
+            a.load(SEL, 2).push(i).raw(EQ).jz('off%d' % i)
+            a.color(it, 0x7f).item(PULSE, it).jmp('next%d' % i)
+            a.label('off%d' % i).color(it, 0x40).item(STOP_PULSE, it)
+            a.label('next%d' % i)
+        a.label('end').load(SEL, 2).store(PREV, 3).raw(RET)
+    def layout(a):                                            # 0x2244: split screen places the items
+        x, y = 8, 12
+        a.raw(0x41).pick(3).call(0x2244, 2)
+        a.load(PLAYERS, 2).push(2).raw(LE).jz('column')
+        a.load(items[1] + y, 2).store(rel + y, 3).raw(RET)    # 2 players: same row
+        a.label('column').load(items[1] + x, 2).store(rel + x, 3)
+        a.load(items[1] + y, 2).load(items[1] + y, 3).raw(0x2a).load(items[0] + y, 3).raw(0x2b)
+        a.store(rel + y, 3).raw(RET)                          # 3-4 players: one step below QUIT
+    def select(a):                                            # 0x2159: as QUIT does, for the new item
+        a.load(SEL, 2).push(2).raw(EQ).jz(0x2159).if_pressed('end')
+        a.push(0).store(4, 3).native(0x212, 0).item(STOP_PULSE, rel).color(rel, 0x40)
+        a.push(0).raw(0x41).var(0x59, 0, 4).raw(10).store(0, 3)                     # hide the menu
+        a.raw(0x41).push(0).raw(0x41).pick(5).push(0x6c).raw(0x25, 0x46)            # leave it ...
+        a.pick(4).push(0x6c).raw(0x25).push(1).raw(0x47, 0x42)                      # ... for the box
+        a.label('end').raw(RET)
+    def answer(a):                                            # 0x2d39: the box's YES / NO
+        a.load(C1 + SEL - C5, 2).push(2).raw(EQ).jz(0x2d39)   # opened by QUIT: unchanged
+        a.load(0x70, 2).push(0).raw(EQ).jz(0x2d39)            # NO: back to the menu, unchanged
+        a.if_pressed('end').native(EXIT_MESSAGE).label('end').raw(RET)
+    f_init, f_dim, f_refresh, f_layout, f_select, f_answer = map(code, (init, dim, refresh, layout, select, answer))
+
+    put(0x1c20, b'\x10' + u32s(3)); put(0x1c4d, b'\x43' + u32s(f_dim))
+    put(0x1b28, b'\x43' + u32s(f_layout))
+    put(0x1cf2, Siren(0x1cf2).jmp(f_refresh).done())
+
+    # --- tables: the menu's children and events, the box's select events, the control list
+    put(0x188 + 4, u32s(4, add(orig[0x3c0:0x3d8] + u32s(0xffffffff, 16))))
+    events = bytearray(orig[0x328:0x3a8]); swap = {0x1aa5: f_init, 0x2159: f_select}
+    for o in range(4, len(events), 8):
+        v = struct.unpack_from('>I', events, o)[0]; struct.pack_into('>I', events, o, swap.get(v, v))
+    ev1 = add(u32s(0xc000ffff, 16) + bytes(events))
+    for o in range(0x4d8, 0x4d8 + 14 * 8, 8):
+        if struct.unpack_from('>I', s.b, o + 4)[0] == 0x2d39: put(o + 4, u32s(f_answer))
+    controls = bytearray(orig[0x30:0x170]); controls[0x20:0x28] = u32s(17, ev1)
+    put(0, u32s(17, add(bytes(controls) + record)))
+    return bytes(s.b)
+
+
+# ---- the Options screen
+VIDEO_MESSAGE = 0x7F02
+OPEN, UP, DOWN, LEFT, RIGHT, ACCEPT, CLOSE = range(7)         # its first argument (kit\\inject.txt)
+VIDEO_ROWS = 10                                               # text objects: title, help, then label, value per row
+GOLD, GRAY = (0x7f, 0x62, 0x1c, 0x6e), (0x5a, 0x5a, 0x5a, 0x6e)      # alpha also brightens: with 0xc8 both come out white
+
+
+def patch_options_screen(d):
+    orig, s = d, Screen(d); put, add, code = s.put, s.add, s.code
+    C0, OBJ, SEL = 0x1308, 0x20e0, 0x74                       # root control data, object table, selection
+    OLD_LEFT, OLD_RIGHT, OLD_BACK = 0x3ae5, 0x3b68, 0x3cda
+    f32 = lambda *v: struct.pack('>%df' % len(v), *v)
+
+    header = bytearray(orig[0x1eb8:0x1eb8 + 0x70])            # a plain control at 0, 0
+    header[8:0x10] = f32(0, 0)
+    def text(x, y, color=GRAY):                               # like the BROWSE / SELECT texts (same font)
+        o = bytearray(orig[0x1d38:0x1d88]); o[0x10:0x14] = u32s(0)
+        o[0x14:0x24] = f32(*color); o[0x34:0x3c] = f32(x, y); return bytes(o)
+    def control(visible, kinds, objects):
+        """Add a control whose one group holds `objects`; returns its data offset and table record."""
+        h = bytearray(header); h[0:4] = u32s(visible)
+        at = add(bytes(h) + u32s(1) + b''.join(objects)); o = at + 0x74; ents = b''
+        for k, b in zip(kinds, objects): ents += u32s(k << 16, o); o += len(b)
+        aux = add(u32s(0xffffffff, 0, at, 0, at)); put(at + 0x64, u32s(aux, aux + 12, aux + 4))
+        sub = add(u32s(at + 0x70, len(kinds), add(ents)))
+        return at, u32s(at, 1, add(u32s(sub)), 0, add(u32s(0, 0)))
+
+    # --- the sign on the wall: the seventh entry. Object 3 of the table is empty and unused.
+    sign, sign_rec = control(1, [7], [text(340, 34)])
+    label = b'ADVANCED VIDEO\0'
+    put(OBJ + 3 * 12, u32s(1, len(label) - 1, add(label)))
+    put(sign + 0x74, u32s(OBJ + 3 * 12 - (sign + 0x74)))
+
+    # --- the panel: the desk picture, darkened, and its texts. Every text has its own string record
+    # with the characters right behind it; the module sets the record's pointer when the panel opens.
+    back = bytearray(orig[0x1388:0x13f8]); back[4:8] = u32s(0x00030000)        # textured, and use the vertex colors
+    for v in range(4): back[0x10 + 24 * v + 12:0x10 + 24 * v + 16] = bytes.fromhex('303030ff')
+    texts = [text(60, 34, GOLD), text(60, 378)]
+    for r in range(VIDEO_ROWS): texts += [text(60, 76 + 30 * r), text(370, 76 + 30 * r)]
+    panel, panel_rec = control(0, [0] + [7] * len(texts), [bytes(back)] + texts)
+    for i in range(len(texts)):
+        words = (b'ADVANCED VIDEO', b'LEFT / RIGHT   CHANGE THE SETTING')[i] if i < 2 else b''
+        o = panel + 0x74 + 0x70 + 0x50 * i; rec = add(u32s(1, 63, 0) + words.ljust(64, b'\0'))
+        put(o, u32s(rec - o))
+    latch = add(u32s(0))
+
+    # --- script. Seen from the root control's pointer:
+    P, S, L = panel - C0, sign - C0, latch - C0
+    def send(a, what):                                        # 0x7F02(what, panel)
+        return a.raw(0x41).push(VIDEO_MESSAGE).push(what).lea(P, 5).push(2).raw(0x0b, 0x42, 0x42, 0x42)
+    def show(a, on):                                          # the panel, and the sign while it is closed
+        for at, v in (P, on), (S, 1 - on): a.push(v).raw(0x41).var(0x59, at, 4).raw(10).store(at, 3)
+        return a
+    def button(what, old):                                    # goes to the panel while it is open
+        def build(a):
+            a.load(P, 2).jz(old or 'end').if_pressed('end'); send(a, what).push(1).store(4, 3)
+            a.label('end').raw(RET)
+        return build
+    def accept(a):                                            # the other entries handle A themselves
+        a.load(P, 2).jz('closed').if_pressed('end'); send(a, ACCEPT).raw(RET)
+        a.label('closed').load(SEL, 2).push(6).raw(EQ).jz('end').if_pressed('end')
+        show(send(a, OPEN), 1).native(0x212, 0x16).label('end').raw(RET)
+    def back_button(a):
+        a.load(P, 2).jz(OLD_BACK).if_pressed('end')
+        show(send(a, CLOSE), 0).native(0x212, 2).label('end').raw(RET)
+    def release(a):                                           # the stick may repeat (as 0x3beb)
+        a.raw(0x41).push(0x268).pick(4).raw(0x07, 0x42).push(0).store(L, 3).raw(RET)
+    f_release = code(release)
+    def stick(a):                                             # vertical, as 0x3c06 does horizontal
+        a.load(P, 2).jz('end').load(L, 2).jz('free').jmp('end')
+        a.label('free').pick(3).push(0x41f00000).raw(0x3a).jz('up'); send(a, DOWN).jmp('hold')
+        a.label('up').pick(3).push(0x41f00000).raw(0x29, 0x3b).jz('end'); send(a, UP)
+        a.label('hold').push(1).store(L, 3)
+        a.raw(0x41).push(0x268).push(f_release).push(250).pick(6).raw(0x06, 0x42).label('end').raw(RET)
+    def highlight(a):                                         # 0x3947(on): light the selected entry
+        a.load(SEL, 2).push(6).raw(EQ).jz('old').pick(3).jz('off')
+        def color(c):
+            a.raw(0x41)
+            for x in c: a.push(x)
+            a.lea(S + 0x74, 7).push(0).push(7).push(4).raw(0x0a, *[0x42] * 5).raw(RET)
+        color(GOLD); a.label('off'); color(GRAY); a.label('old').load(SEL, 2).jmp(0x394e)
+    left, right = code(button(LEFT, OLD_LEFT)), code(button(RIGHT, OLD_RIGHT))
+    put(0x3c4b, b'\x43' + u32s(right)); put(0x3cb8, b'\x43' + u32s(left))    # the horizontal stick
+    put(0x391b, b'\x10' + u32s(6)); put(0x392e, b'\x10' + u32s(6))           # entries 0..6
+    put(0x3947, Siren(0x3947).jmp(code(highlight)).done())
+    f_accept = code(accept)
+    new = {4: left, 5: right, 6: code(back_button)}
+    more = {2: code(button(UP, 0)), 3: code(button(DOWN, 0)), 0x11: code(stick), 0xe: f_accept, 7: f_accept}
+
+    # --- tables: the root's children and events, the control list
+    ents, events = add(u32s(0xffffffff, 23, 0xffffffff, 24)), b''
+    subs = add(orig[0x3a0:0x3c4] + u32s(add(u32s(add(u32s(1)), 2, ents))))
+    for o in range(0x3c4, 0x3c4 + 17 * 8, 8):
+        k, v = struct.unpack_from('>II', orig, o)
+        if k == 0x8000fffe: events += u32s(0xc000ffff, 23, 0xc000ffff, 24)
+        events += u32s(k, new.get(k & 0xffff, v) if k >> 16 == 0x8000 else v)
+    for k, v in more.items(): events += u32s(0x80000000 | k, v)
+    controls = bytearray(orig[0x30:0x30 + 23 * 20])
+    controls[4:20] = u32s(10, subs, len(events) // 8, add(events))
+    put(0, u32s(25, add(bytes(controls) + sign_rec + panel_rec)))
+    return bytes(s.b)
+
+
+# ------------------------------------------------------------------ fixes to one archive member
+class MemberFix:
+    """`undo` holds the original bytes of the in-place edits, so reverting needs no copy of the file."""
+    def __init__(self, name, files, member, size, orig, done, build, undo):
+        self.name, self.files, self.member, self.size = name, files, member, size
+        self.orig, self.done, self.build, self.undo = orig, done, build, undo
+
+    def apply(self, viv, want):
+        """viv with the member patched (want) or original; None if it is some other file."""
+        hs, ents = viv_read(viv)
+        e = next((e for e in ents if e[0] == self.member), None)
+        if e is None: return None
+        h, (have, goal) = sha(e[1]), (self.orig, self.done) if want else (self.done, self.orig)
+        if h == goal: return viv
+        if h != have or viv_write(hs, ents) != viv: return None
+        if want: e[1] = self.build(e[1])
+        else:
+            b = bytearray(e[1][:self.size])
+            for off, x in self.undo: b[off:off + len(x) // 2] = bytes.fromhex(x)
+            e[1] = bytes(b)
+        return viv_write(hs, ents) if sha(e[1]) == goal else None
+
+
+PAUSE_FIX = MemberFix(
+    'EXIT TO DESKTOP in the pause menu', r'DATA\*\*\level.viv', b'PauseScr.scr', 14719,
+    '56bb72d5c8e21e4a61fc019b55e4e58d00fd5fd70e67eb98abef30ad0735e03e', '4b8e20e390792fc1bbd53bb1ec27280643859f7daca70b42296e6c9e6acad74d', patch_pause_screen, [(0x3, '1000000030'), (0x18f, '03000003c0'), (0x536, '2d39'), (0x53e, '2d39'), (0xda1, 'ff80'), (0x1723, '0000001848'), (0x172f, '000000184c'), (0x1b2b, '2244'), (0x1c24, '02'), (0x1c50, '1c6e'), (0x1cf2, '5500000074ff')])
+OPTIONS_FIX = MemberFix(
+    'ADVANCED VIDEO in the Options screen', r'DATA\SHELL\shell.viv', b'Options_Main.SCR', 15657,
+    '6b64c6244d7b12503fc9a7e7f116d781f292173f5deab11da85c70761703d365', '9ac472caf60be5926d3d15a41b3dc64baa39c263715d2a9881ed3e3f0b7ace18', patch_options_screen, [(0x3, '1700000030'), (0x210b, '00000021a4'), (0x391f, '05'), (0x3932, '05'), (0x3947, '5500000074ff'), (0x3c4e, '3b68'), (0x3cbb, '3ae5')])
+
+
 # ------------------------------------------------------------------ the fixes
 def fix_gerritt(viv):
     hs, ents = viv_read(viv)
@@ -149,6 +422,16 @@ FIXES = [  # (name, file under files\, original SHA-256, patched SHA-256, functi
 def sha(b): return hashlib.sha256(b).hexdigest()
 
 
+def write(path, data):
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as o: o.write(data)
+    for wait in 0.5, 1, 2, None:                              # a virus scanner can hold the file for a moment
+        try: return os.replace(tmp, path)
+        except PermissionError:
+            if wait is None: os.remove(tmp); raise
+            time.sleep(wait)
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(args) != 1: print(__doc__); return 2
@@ -157,7 +440,9 @@ def main():
     bad = 0
     for name, rel, orig, done, fn in FIXES:
         f = os.path.join(files, rel); b = os.path.join(backup, rel)
-        data = open(f, 'rb').read(); h = sha(data)
+        raw = open(f, 'rb').read()
+        data = PAUSE_FIX.apply(raw, False) or raw      # hashes are of the file without the pause-menu fix
+        h = sha(data)
         if revert:
             if h == done and os.path.exists(b) and sha(open(b, 'rb').read()) == orig:
                 shutil.copyfile(b, f); print('reverted:', name)
@@ -168,13 +453,25 @@ def main():
         new = fn(data)
         if sha(new) != done: print('FAILED (unexpected result):', name); bad += 1; continue
         if check: print('would apply:', name); continue
-        os.makedirs(os.path.dirname(b), exist_ok=True)
-        if not os.path.exists(b): shutil.copyfile(f, b)
-        tmp = f + '.tmp'
-        open(tmp, 'wb').write(new); os.replace(tmp, f)
+        if not os.path.exists(b):
+            os.makedirs(os.path.dirname(b), exist_ok=True); write(b, data)
+        write(f, new)
         print('applied:', name)
+
+    what = 'would change' if check else 'reverted in' if revert else 'applied to'
+    for fix in PAUSE_FIX, OPTIONS_FIX:
+        changed = same = 0
+        for f in sorted(glob.glob(os.path.join(glob.escape(files), fix.files))):
+            data = open(f, 'rb').read(); new = fix.apply(data, not revert)
+            if new is None: print('SKIPPED (not the original screen):', fix.name, os.path.relpath(f, files)); bad += 1
+            elif new == data: same += 1
+            else:
+                if not check: write(f, new)
+                changed += 1
+        print('%s: %s %d files, %d already done' % (fix.name, what, changed, same))
     return 1 if bad else 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try: sys.exit(main())
+    except OSError as e: print('FAILED:', e); sys.exit(3)     # setup tries again at the next start

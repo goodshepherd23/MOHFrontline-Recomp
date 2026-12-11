@@ -7,4 +7,42 @@
 # horizontal tangent is widened by 16:9 / 4:3, so the game itself draws and culls a wider view and
 # Dolphin only has to show the picture at 16:9. Dolphin's widescreen hack widened the picture
 # without the game knowing, so objects near the left and right edges were culled and popped.
-80079E7C { static int dr_ws = -1; if (dr_ws < 0) { extern char* getenv(const char*); const char* e = getenv("MOHF_WIDESCREEN"); dr_ws = e && e[0] == '1'; } if (dr_ws) ctx->fpr[1] = atan(tan(ctx->fpr[1]) * (4.0 / 3.0)); }
+# The in-game Advanced Video screen can change it while playing: the runtime then exports the choice as
+# MOHF_Widescreen (-1 until it is changed there).
+80079E7C { static int dr_ws = -1; static volatile int* dr_live; if (dr_ws < 0) { extern char* getenv(const char*); extern __declspec(dllimport) void* __stdcall GetModuleHandleW(const unsigned short*); extern __declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*); const char* e = getenv("MOHF_WIDESCREEN"); dr_ws = e && e[0] == '1'; dr_live = (volatile int*)GetProcAddress(GetModuleHandleW(0), "MOHF_Widescreen"); } if (dr_live && *dr_live >= 0 ? *dr_live : dr_ws) ctx->fpr[1] = atan(tan(ctx->fpr[1]) * (4.0 / 3.0)); }
+#
+# Unlock everything (MOHF_UNLOCK_ALL=1, the launcher's "Unlock everything" box). The game has its own
+# unlock-all, CShellMenu::ActivateCheatNamed_All at 0x800DFCA8 (reached through a secret password in
+# CheckIfValidPassword): every secret code under the Options typewriter, every level, gold stars,
+# medals and gallery movies. The main loop calls ShellUpdate(r30 + 0x850, ms) at 0x80018058; at the
+# return address 0x8001805C the volatile registers are dead (the next instructions load r3 and r4
+# again). There, while the shell is on (shell+0x1908) and any of the 10 secret codes is still locked
+# (2-bit states at shell+0x14..0x16, 0 = locked), it makes a real guest call: lr = 0x8001805C,
+# r3 = shell, pc = 0x800DFCA8, and returns to the dispatcher, which runs the function like any other
+# guest code (interrupts included) and comes back here. By then nothing is locked, so it carries on.
+# A memory card loaded later relocks the codes, and it runs once more. (A nested host call from inside
+# ShellUpdate broke when an interrupt arrived during it.)
+8001805C { static int dr_ua = -1; if (dr_ua < 0) { extern char* getenv(const char*); const char* e = getenv("MOHF_UNLOCK_ALL"); dr_ua = e && e[0] == '1'; } if (dr_ua) { u32 sh = ctx->gpr[30] + 0x850u; u32 st = ((u32)mem_read8(ctx, sh + 0x14) << 16) | ((u32)mem_read8(ctx, sh + 0x15) << 8) | mem_read8(ctx, sh + 0x16); int locked = 0; for (int i = 0; i < 10; i++) if (((st >> (22 - 2 * i)) & 3) == 0) locked = 1; if (locked && mem_read8(ctx, sh + 0x1908)) { ctx->gpr[3] = sh; ctx->lr = 0x8001805Cu; ctx->pc = 0x800DFCA8u; return; } } }
+#
+# Invincibility and infinite ammo, like the Action Replay codes (MOHF_INVINCIBLE=1, MOHF_INFINITE_AMMO=1,
+# the launcher's boxes). The game keeps two debug flags in g_cheats (0x80196A94): byte 0 is god mode
+# (BIFunc_IsPlayerInvincible and the player's bullet, explosion and falling damage paths check it) and
+# byte 1 skips the clip decrement in CWeapon::FireBullet (0x800D545C). CShellMenu::SetGlobalCheatStructure
+# clears both when a level starts, so CPlayerObject::BeginUpdate (0x800A27F8, every player frame) sets
+# them again.
+800A27F8 { static int dr_inv = -1, dr_ammo = 0; if (dr_inv < 0) { extern char* getenv(const char*); const char* e = getenv("MOHF_INVINCIBLE"); dr_inv = e && e[0] == '1'; e = getenv("MOHF_INFINITE_AMMO"); dr_ammo = e && e[0] == '1'; } if (dr_inv) mem_write8(ctx, 0x80196A94u, 1); if (dr_ammo) mem_write8(ctx, 0x80196A95u, 1); }
+#
+# Quit to Desktop. Menu scripts reach the game through GameMessage(msg, lib, screen, nargs, args, ret)
+# at 0x8008D1EC (the bytecode's native call); unknown message ids fall through to its end and do
+# nothing. Message 0x7F01 (sent by the EXIT TO DESKTOP entry kit\patch_data.py adds to the pause menu) posts
+# WM_CLOSE (0x10) to this process's visible top-level windows, the same as the window's close button,
+# so the runtime shuts down normally and the memory card is written out.
+8008D1EC { if (ctx->gpr[3] == 0x7F01u) { extern __declspec(dllimport) void* __stdcall FindWindowExW(void*, void*, const unsigned short*, const unsigned short*); extern __declspec(dllimport) unsigned long __stdcall GetWindowThreadProcessId(void*, unsigned long*); extern __declspec(dllimport) int __stdcall IsWindowVisible(void*); extern __declspec(dllimport) int __stdcall PostMessageW(void*, unsigned, unsigned long long, long long); extern __declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void); unsigned long me = GetCurrentProcessId(); void* w = 0; while ((w = FindWindowExW(0, w, 0, 0)) != 0) { unsigned long pid = 0; GetWindowThreadProcessId(w, &pid); if (pid == me && IsWindowVisible(w)) PostMessageW(w, 0x10u, 0, 0); } } }
+#
+# Advanced Video. The ADVANCED VIDEO panel kit\patch_data.py adds to the Options screen sends message
+# 0x7F02(what, panel): 0 open, 1 up, 2 down, 3 left, 4 right, 5 A (same as right), 6 close. The panel's 22
+# text objects (0x50 bytes each, from panel+0xE4: title, help, then label and value of 10 rows) point to
+# string records {1, length, pointer} with 64 characters behind them. Opening sets those pointers; every
+# message then asks the runtime (MOHF_VideoMenu, exported by moderngekko-run.exe) for the texts and
+# writes them and the colors into the objects, the selected value as "< value >".
+8008D1EC { if (ctx->gpr[3] == 0x7F02u) { extern __declspec(dllimport) void* __stdcall GetModuleHandleW(const unsigned short*); extern __declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*); static int (*video)(int, int, int, char*, char*, int); static int sel, n; int what = (int)mem_read32(ctx, ctx->gpr[7]); u32 text = mem_read32(ctx, ctx->gpr[7] + 4) + 0xE4u; if (what == 0) { if (!video) video = (int (*)(int, int, int, char*, char*, int))GetProcAddress(GetModuleHandleW(0), "MOHF_VideoMenu"); sel = 0; n = video ? video(0, 0, 0, 0, 0, 0) : 0; if (n > 10) n = 10; for (int i = 0; i < 22; i++) { u32 rec = mem_read32(ctx, text + 0x50u * i); mem_write32(ctx, rec + 8, rec + 12); } } else if (n) { if (what == 1) sel = (sel + n - 1) % n; if (what == 2) sel = (sel + 1) % n; if (what == 3) video(2, sel, -1, 0, 0, 0); if (what == 4 || what == 5) video(2, sel, 1, 0, 0, 0); if (what == 6) video(3, 0, 0, 0, 0, 0); } for (int r = 0; r < 10; r++) { char s[2][64] = { "", "" }; if (r < n) { video(1, r, 0, s[0], s[1], 60); if (r == sel) { size_t len = strlen(s[1]); memmove(s[1] + 2, s[1], len); memcpy(s[1], "< ", 2); memcpy(s[1] + 2 + len, " >", 3); } } else if (!n && !r) memcpy(s[0], "Needs the newer runtime", 24); for (int k = 0; k < 2; k++) { u32 o = text + 0x50u * (2 + 2 * r + k), rec = mem_read32(ctx, o); for (int i = 0; i < 64; i++) mem_write8(ctx, rec + 12 + i, (u8)s[k][i]); mem_write32(ctx, o + 0x14, r == sel ? 0x42FE0000u : 0x42B40000u); mem_write32(ctx, o + 0x18, r == sel ? 0x42C40000u : 0x42B40000u); mem_write32(ctx, o + 0x1C, r == sel ? 0x41E00000u : 0x42B40000u); } } } }

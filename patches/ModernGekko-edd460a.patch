@@ -1,3 +1,15 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c0548a0..c710db7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -419,6 +419,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
+         tools/netplay_session.cpp
+         tools/frontend_config.cpp
+         tools/dol_patch.cpp
++        tools/video_menu.cpp
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdl3.cpp
+         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
+     target_include_directories(moderngekko-run PRIVATE
 diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
 index f9b5405..6028446 100644
 --- a/src/runtime/dolphin_runtime.cpp
@@ -248,3 +260,336 @@ index af1c2a5..4b984de 100644
    }
  
    std::cout << "\n[3/6] Collecting raw profiles\n";
+diff --git a/tools/video_menu.cpp b/tools/video_menu.cpp
+new file mode 100644
+index 0000000..0094d7d
+--- /dev/null
++++ b/tools/video_menu.cpp
+@@ -0,0 +1,327 @@
++// Local addition: the settings behind the in-game "Advanced Video" screen.
++//
++// The recompiled game module draws the screen with the game's own menu system and calls
++// MOHF_VideoMenu (found with GetProcAddress on this executable) for the text of each row and to
++// change it. Everything except the renderer is applied at once, and everything is written to the
++// same files the launcher and Dolphin use, so the choice is kept.
++
++#ifdef _WIN32
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <iterator>
++#include <string>
++#include <vector>
++
++#include <windows.h>
++
++#include "Common/CommonPaths.h"
++#include "Common/Config/Config.h"
++#include "Common/FileUtil.h"
++#include "Common/StringUtil.h"
++#include "Core/Config/GraphicsSettings.h"
++#include "VideoCommon/VideoConfig.h"
++
++// Read by the module's camera hook (kit\inject.txt); -1 = not set here, use MOHF_WIDESCREEN.
++extern "C" __declspec(dllexport) volatile int MOHF_Widescreen = -1;
++
++namespace
++{
++enum Row
++{
++  Resolution,
++  AntiAliasing,
++  Anisotropy,
++  Widescreen,
++  Fullscreen,
++  VSync,
++  PixelLighting,
++  Fog,
++  ShowFps,
++  Renderer,
++  RowCount
++};
++
++constexpr const char* LABELS[RowCount] = {
++    "Resolution",  "Anti-Aliasing",      "Anisotropic Filtering", "Widescreen",
++    "Fullscreen",  "V-Sync",             "Per-Pixel Lighting",    "Fog",
++    "FPS Counter", "Renderer (restart)",
++};
++constexpr const char* BACKENDS[][2] = {  // config.ini value, name shown
++    {"D3D11", "Direct3D 11"}, {"Vulkan", "Vulkan"}, {"OpenGL", "OpenGL"}};
++constexpr int MAX_SCALE = 8;
++// PlatformWin32.cpp: the View > Fullscreen menu command.
++constexpr WPARAM ID_FULLSCREEN = 41004;
++
++struct AAMode
++{
++  u32 samples;
++  bool ssaa;
++};
++
++std::wstring ConfigIni()
++{
++  return UTF8ToWString(File::GetUserPath(D_USER_IDX) + "config.ini");
++}
++
++void WriteVideo(const wchar_t* key, const std::string& value)
++{
++  WritePrivateProfileStringW(L"Video", key, UTF8ToWString(value).c_str(), ConfigIni().c_str());
++}
++
++std::vector<AAMode> AAModes()
++{
++  std::vector<AAMode> modes{{1, false}};
++  for (const bool ssaa : {false, true})
++  {
++    if (ssaa && !g_backend_info.bSupportsSSAA)
++      continue;
++    for (const u32 samples : g_backend_info.AAModes)
++    {
++      if (samples > 1 && samples <= 8)
++        modes.push_back({samples, ssaa});
++    }
++  }
++  return modes;
++}
++
++HWND GameWindow()
++{
++  HWND window = nullptr;
++  while ((window = FindWindowExW(nullptr, window, L"DolphinNoGUI", nullptr)) != nullptr)
++  {
++    DWORD process = 0;
++    GetWindowThreadProcessId(window, &process);
++    if (process == GetCurrentProcessId())
++      return window;
++  }
++  return nullptr;
++}
++
++// The window belongs to the host thread, which needs a moment to switch: for that long, go by the
++// request. After it by the window itself, because F11 and Alt+Enter switch it too.
++bool s_requested_fullscreen = false;
++ULONGLONG s_request_end = 0;
++
++bool IsFullscreen()
++{
++  if (GetTickCount64() < s_request_end)
++    return s_requested_fullscreen;
++  const HWND window = GameWindow();
++  return window && !(GetWindowLongW(window, GWL_STYLE) & WS_CAPTION);
++}
++
++// Ubershaders draw what has no shader of its own yet, but each combination of these three settings
++// needs its own set, which takes minutes to compile with Direct3D. Only the combination the kit
++// ships with (compiled at the first start) uses them. With the others a new effect appears a
++// moment late the first time instead.
++void UpdateShaderMode()
++{
++  const ShaderCompilationMode mode = Config::Get(Config::GFX_SHADER_COMPILATION_MODE);
++  if (mode != ShaderCompilationMode::AsynchronousUberShaders &&
++      mode != ShaderCompilationMode::AsynchronousSkipRendering)
++  {
++    return;
++  }
++  const bool shipped =
++      Config::Get(Config::GFX_MSAA) <= 1 && !Config::Get(Config::GFX_ENABLE_PIXEL_LIGHTING) &&
++      Config::Get(Config::GFX_ENHANCE_MAX_ANISOTROPY) <= AnisotropicFilteringMode::Force1x;
++  Config::SetBaseOrCurrent(Config::GFX_SHADER_COMPILATION_MODE,
++                           shipped ? ShaderCompilationMode::AsynchronousUberShaders :
++                                     ShaderCompilationMode::AsynchronousSkipRendering);
++}
++
++int BackendIndex()
++{
++  wchar_t value[32];
++  GetPrivateProfileStringW(L"Video", L"backend", L"D3D11", value, int(std::size(value)),
++                           ConfigIni().c_str());
++  for (int i = 0; i < int(std::size(BACKENDS)); ++i)
++  {
++    if (_wcsicmp(value, UTF8ToWString(BACKENDS[i][0]).c_str()) == 0)
++      return i;
++  }
++  return 0;
++}
++
++int Step(int value, int direction, int count)
++{
++  return ((value + direction) % count + count) % count;
++}
++
++template <typename T>
++void Toggle(const Config::Info<T>& info)
++{
++  Config::SetBaseOrCurrent(info, !Config::Get(info));
++}
++
++std::string Value(int row)
++{
++  const auto on_off = [](bool on) { return std::string(on ? "ON" : "OFF"); };
++  switch (row)
++  {
++  case Resolution:
++  {
++    const int scale = Config::Get(Config::GFX_EFB_SCALE);
++    if (scale <= 0)
++      return "Auto";
++    return std::to_string(640 * scale) + " x " + std::to_string(528 * scale) +
++           (scale == 1 ? " (original)" : "");
++  }
++  case AntiAliasing:
++  {
++    const u32 samples = Config::Get(Config::GFX_MSAA);
++    if (samples <= 1)
++      return "OFF";
++    return std::to_string(samples) + (Config::Get(Config::GFX_SSAA) ? "x SSAA" : "x MSAA");
++  }
++  case Anisotropy:
++  {
++    const int mode = int(Config::Get(Config::GFX_ENHANCE_MAX_ANISOTROPY));
++    if (mode <= 0)
++      return "OFF";
++    return std::to_string(1 << mode) + "x";
++  }
++  case Widescreen:
++    return Config::Get(Config::GFX_ASPECT_RATIO) == AspectMode::ForceWide ? "16:9" : "4:3";
++  case Fullscreen:
++    return on_off(IsFullscreen());
++  case VSync:
++    return on_off(Config::Get(Config::GFX_VSYNC));
++  case PixelLighting:
++    return on_off(Config::Get(Config::GFX_ENABLE_PIXEL_LIGHTING));
++  case Fog:
++    return on_off(!Config::Get(Config::GFX_DISABLE_FOG));
++  case ShowFps:
++    return on_off(Config::Get(Config::GFX_SHOW_FPS));
++  case Renderer:
++    return BACKENDS[BackendIndex()][1];
++  default:
++    return {};
++  }
++}
++
++void Change(int row, int direction)
++{
++  switch (row)
++  {
++  case Resolution:
++  {
++    const int now = std::clamp(Config::Get(Config::GFX_EFB_SCALE), 1, MAX_SCALE);
++    const int scale = Step(now - 1, direction, MAX_SCALE) + 1;
++    Config::SetBaseOrCurrent(Config::GFX_EFB_SCALE, scale);
++    WriteVideo(L"resolution", std::to_string(640 * scale) + "x" + std::to_string(528 * scale));
++    break;
++  }
++  case AntiAliasing:
++  {
++    const std::vector<AAMode> modes = AAModes();
++    const u32 samples = Config::Get(Config::GFX_MSAA);
++    const bool ssaa = samples > 1 && Config::Get(Config::GFX_SSAA);
++    int now = 0;
++    for (int i = 0; i < int(modes.size()); ++i)
++    {
++      if (modes[i].samples == samples && modes[i].ssaa == ssaa)
++        now = i;
++    }
++    const AAMode next = modes[Step(now, direction, int(modes.size()))];
++    Config::ConfigChangeCallbackGuard guard;
++    Config::SetBaseOrCurrent(Config::GFX_MSAA, next.samples);
++    Config::SetBaseOrCurrent(Config::GFX_SSAA, next.ssaa);
++    UpdateShaderMode();
++    break;
++  }
++  case Anisotropy:
++  {
++    const int now = std::max(int(Config::Get(Config::GFX_ENHANCE_MAX_ANISOTROPY)), 0);
++    const int mode = Step(now, direction, 5);
++    Config::ConfigChangeCallbackGuard guard;
++    Config::SetBaseOrCurrent(Config::GFX_ENHANCE_MAX_ANISOTROPY,
++                             mode ? AnisotropicFilteringMode(mode) :
++                                    AnisotropicFilteringMode::Default);
++    UpdateShaderMode();
++    break;
++  }
++  case Widescreen:
++  {
++    const bool wide = Config::Get(Config::GFX_ASPECT_RATIO) != AspectMode::ForceWide;
++    Config::SetBaseOrCurrent(Config::GFX_ASPECT_RATIO,
++                             wide ? AspectMode::ForceWide : AspectMode::Auto);
++    MOHF_Widescreen = wide;
++    break;
++  }
++  case Fullscreen:
++  {
++    if (GetAsyncKeyState(VK_MENU) & 0x8000)
++      break;  // Alt+Enter: the window switches by itself, and Enter is also the A button
++    const bool fullscreen = !IsFullscreen();
++    if (const HWND window = GameWindow())
++    {
++      PostMessageW(window, WM_COMMAND, ID_FULLSCREEN, fullscreen ? 2 : 1);
++      s_requested_fullscreen = fullscreen;
++      s_request_end = GetTickCount64() + 500;
++      WriteVideo(L"fullscreen", fullscreen ? "true" : "false");
++    }
++    break;
++  }
++  case VSync:
++    Toggle(Config::GFX_VSYNC);
++    break;
++  case PixelLighting:
++  {
++    Config::ConfigChangeCallbackGuard guard;
++    Toggle(Config::GFX_ENABLE_PIXEL_LIGHTING);
++    UpdateShaderMode();
++    break;
++  }
++  case Fog:
++    Toggle(Config::GFX_DISABLE_FOG);
++    break;
++  case ShowFps:
++    Toggle(Config::GFX_SHOW_FPS);
++    break;
++  case Renderer:
++    WriteVideo(L"backend",
++               BACKENDS[Step(BackendIndex(), direction, int(std::size(BACKENDS)))][0]);
++    break;
++  default:
++    break;
++  }
++}
++}  // namespace
++
++// op 0: returns the number of rows (the screen opens).
++// op 1: copies the label and value of `row` (each at most `size` bytes with the terminator).
++// op 2: changes `row` by `direction` (-1 or 1).
++// op 3: saves Dolphin's settings (the screen closes).
++extern "C" __declspec(dllexport) int MOHF_VideoMenu(int op, int row, int direction, char* label,
++                                                    char* value, int size)
++{
++  if (op == 0)
++  {
++    s_request_end = 0;
++    return RowCount;
++  }
++  if (op == 3)
++  {
++    Config::Save();
++    return 1;
++  }
++  if (row < 0 || row >= RowCount)
++    return 0;
++  if (op == 2)
++  {
++    Change(row, direction < 0 ? -1 : 1);
++    return 1;
++  }
++  if (op == 1 && label && value && size > 0)
++  {
++    std::snprintf(label, size, "%s", LABELS[row]);
++    std::snprintf(value, size, "%s", Value(row).c_str());
++    return 1;
++  }
++  return 0;
++}
++
++#endif
