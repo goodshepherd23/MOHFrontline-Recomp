@@ -286,8 +286,8 @@ static void save_settings(HWND w) {
  *   s = smooth(min(1, delta * gain), 0, 0.15)   holds the latest movement for up to 150 ms,
  *   tilt = min(1, (s > 0.02) * 0.55 + s * 0.6)  starts at 0.55 because the game ignores smaller
  *                                                 tilts (0.6 reached it as 23 of 121),
- * which reads as a steady tilt while the mouse moves (slow: ~42, medium and fast: 121) and 0 when it
- * stops. The sensitivity slider sets the gain. Dolphin functions are bare names; "$name" is a
+ * which reads as a steady tilt while the mouse moves (slow: ~42, medium and fast: 121, measured at
+ * the old 0.10 gain) and 0 when it stops. The sensitivity slider sets the gain. Dolphin functions are bare names; "$name" is a
  * variable, which silently reads 0. Only lines that still use the mouse (the kit's old or new
  * default) are rewritten, so a player's own mapping is left alone. */
 static int mouse_sensitivity(void) {
@@ -301,7 +301,7 @@ static void apply_mouse_look(int sens) {
     static const wchar_t generated_end[] = L", 0, 0.15) * 0.6)";
     wchar_t pad[PATHMAX], v[1024], mine[512], out[1024];
     path(pad, L"user\\Config\\GCPadNew.ini");
-    double gain = 0.02 * sens;
+    double gain = 0.03 * sens;   /* was 0.02 * sens; players found the default sluggish */
     for (int i = 0; i < 4; i++) {
         GetPrivateProfileStringW(L"GCPad1", keys[i], L"", v, 1024, pad);
         wchar_t old_plain[64]; swprintf(old_plain, 64, L"`%ls`", axes[i]);

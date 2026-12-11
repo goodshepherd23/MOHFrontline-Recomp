@@ -59,7 +59,8 @@ After that, a settings window opens before each start:
 - **Sound output** (v0.2.6): **Standard** (Windows' default output, as before), or
   [OpenAL Soft](https://github.com/kcat/openal-soft) for **headphones** (HRTF 3D surround) or
   **speakers** (stereo, 5.1 or 7.1, whatever Windows reports). See [Surround sound](#surround-sound-openal-soft).
-- **Mouse sensitivity:** how fast the mouse turns the view (1 to 10, default 5).
+- **Mouse sensitivity:** how fast the mouse turns the view (1 to 10, default 5). Every step is 1.5 times
+  faster than before, after players found the default sluggish; the old default is about 3 now.
 - **Reset controls:** puts the default controls below back.
 - **Change disc**, **Rebuild** and **Open folder**.
 
