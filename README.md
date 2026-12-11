@@ -2,25 +2,24 @@
 
 A native Windows build of **Medal of Honor: Frontline** (GameCube, USA), made from your own disc.
 
-> **What's new in v0.2.5.** v0.2.5 is out, thanks to a player report:
+> **New in v0.2.6:** surround sound through [OpenAL Soft](#surround-sound-openal-soft): HRTF 3D surround on
+> headphones, or 5.1/7.1 on speakers (**Sound output** in the settings window). On PCs with two GPUs (most
+> gaming laptops, or a desktop with two cards) the game now runs on the high-performance GPU. In Operation Rapunzel, Gerritt now
+> [waits for you](#game-data-fixes) instead of walking off to the balcony alone. No rebuild needed.
 >
-> - No more pop-in in widescreen. Objects near the left and right edges used to cull in and out, because
->   Dolphin's widescreen hack widened the picture without the game knowing. The game now widens its own camera,
->   so it draws the sides properly. Untick Widescreen in the settings window for the original 4:3 picture.
-> - Setup is much faster: the game builds in about 8 minutes instead of about 21 on a 15 W laptop CPU (Intel
->   i7-1355U). Speed in game is unchanged.
-> - Everything from v0.2.4 is still there: much faster missions, fast start-up, real fullscreen and normal
->   sound pitch.
+> **What's new in v0.2.4.** Thanks to everyone who left feedback. v0.2.4 is out and runs a lot better:
 >
-> The first start after updating rebuilds the game from your disc once (about 8 to 20 minutes, progress
-> shown); settings and saves are kept. If anything still pops in, or it runs poorly for you, please say what
-> CPU and GPU you have.
-
-> **Running a little slow, or glitchy sound with Accurate audio?** Both come from the game running below full
-> speed on your PC. With Accurate audio on, the sound is stretched to keep its normal pitch below 100%, and that
-> stretching is what sounds glitchy. Tick "Show speed in the title bar" in the settings window to see your speed.
-> On an AMD Radeon card, try Graphics: Vulkan, because Direct3D 11 is often slower on AMD drivers. Unticking
-> Accurate audio gives a few percent more speed, but it drops some sound effects. More speed work is in progress.
+> - Much faster in missions: the opening mission went from about 73% to 93% speed on a 15 W laptop CPU
+>   (Intel i7-1355U). The audio chip was being run on its own thread on CPUs with more than 4 cores, and the
+>   game spent much of its time waiting on it. That's fixed.
+> - Start-up takes seconds again (v0.2.2 and v0.2.3 re-checked every game file on every launch).
+> - Fullscreen is real borderless fullscreen, with no border around the picture.
+> - Sound keeps its pitch when the game runs below full speed.
+> - Earlier updates added keyboard and mouse with smooth mouse look, a settings window, quick save (F5) and
+>   load (F9), fixed movie stripes, and all sound effects.
+>
+> The first start after updating rebuilds the game from your disc once (20 to 60 minutes, progress shown);
+> settings and saves are kept. If it still runs poorly for you, please say what CPU and GPU you have.
 
 The game's program is statically recompiled to C with [DolRecomp](https://github.com/ExpansionPak/DolRecomp)
 and compiled on your PC into a native module. That module runs on
@@ -57,6 +56,9 @@ After that, a settings window opens before each start:
 - **Graphics:** Direct3D 11 (recommended), Vulkan or OpenGL.
 - **Fullscreen** (borderless, the whole screen), **Widescreen** and **Show speed in the title bar**.
 - **Accurate audio:** Dolphin's DSP LLE, on by default. The faster HLE drops sound effects in this game. Untick it for a few percent more speed.
+- **Sound output** (v0.2.6): **Standard** (Windows' default output, as before), or
+  [OpenAL Soft](https://github.com/kcat/openal-soft) for **headphones** (HRTF 3D surround) or
+  **speakers** (stereo, 5.1 or 7.1, whatever Windows reports). See [Surround sound](#surround-sound-openal-soft).
 - **Mouse sensitivity:** how fast the mouse turns the view (1 to 10, default 5).
 - **Reset controls:** puts the default controls below back.
 - **Change disc**, **Rebuild** and **Open folder**.
@@ -114,12 +116,47 @@ game kept culling objects outside its old 4:3 view and they popped in and out at
 `kit\inject.txt`. Menus and the HUD still come out stretched sideways. Untick **Widescreen** in the settings
 window for the original 4:3 picture.
 
+### Surround sound (OpenAL Soft)
+
+Choose **OpenAL Soft: headphones** or **OpenAL Soft: speakers** under **Sound output** in the settings
+window. The game's sound then plays through [OpenAL Soft](https://github.com/kcat/openal-soft) 1.25.2
+(`runtime\OpenAL32.dll`) instead of Windows' default output, and Dolphin's Dolby Pro Logic II decoder
+unfolds the game's stereo mix into 5.1 (front, centre, surround channels):
+
+- **Headphones:** OpenAL Soft places the six channels as virtual speakers around you with its HRTF, so
+  surround sounds come from behind rather than from inside your head. Use this with any headphones,
+  whatever Windows calls the device.
+- **Speakers:** the 5.1 mix plays on a 5.1 or 7.1 system, or is folded down on stereo speakers.
+
+The surround decoding needs **Accurate audio** (Dolphin decodes Pro Logic II only with DSP LLE); with it
+unticked the sound stays stereo. The game itself only mixes stereo (its sound menu offers Mono and Stereo),
+so this is surround made from that mix, not per-sound 3D positioning: true positional 3D sound, reverb and
+occlusion would need the game's own sound engine rerouted to OpenAL, which this kit doesn't do yet.
+
+The launcher keeps OpenAL Soft's settings in `user\alsoft.ini` (passed with `ALSOFT_CONF`, so your other
+OpenAL programs are not affected). It only sets `channels`, `stereo-mode` and `stereo-encoding`; anything
+else you add there (see OpenAL Soft's `alsoftrc.sample`, for example `hrtf-mode` or a custom `.mhr` HRTF
+file) is kept.
+
 ## Performance
 
 How fast it runs depends on your CPU's single-core speed. On a 15 W laptop CPU (Intel i7-1355U), plugged in,
 menus run at full speed and the opening mission at about **70 to 85%**. On battery it is much slower. Faster
 desktop CPUs do better. The kit raises the game's priority and turns off Windows power throttling
 for it. Direct3D 11 at the native resolution is the fastest setting.
+
+**The very first start pauses for a few minutes.** Before the first picture, Dolphin compiles its ubershaders
+(the ones that draw while the game's own shaders are built). With Direct3D 11 this took about 4.5 minutes on
+a desktop Intel i5-12600KF, with the window black, `0.0 FPS` in the title and every CPU core busy. It is not
+a hang, and it happens once: the result is kept in `user\Cache\Shaders`, and later starts skip it.
+With **Vulkan** the same first start reached full speed after about 15 seconds on that PC.
+
+**Two GPUs:** on a PC with two GPUs (a laptop with integrated and discrete graphics, or a desktop with two
+cards) the launcher sets the game to Windows' **high-performance GPU** the first time it starts the game
+(the same as Settings > System > Display > Graphics > the game > High performance). Without this, Windows
+may pick the slower GPU for an app it doesn't know. It is only set if the game has no entry there yet,
+so a choice you make in that Settings page is kept. To choose a GPU yourself, add
+`runtime\moderngekko-run.exe` there.
 
 Shaders are compiled in the background (Dolphin's ubershaders draw in the meantime), so an effect that appears
 for the first time doesn't freeze the game, and shaders the game has used before are built while it loads. When the game runs below full speed, the sound keeps its pitch instead of
@@ -157,6 +194,20 @@ Other speed work, none of which changes what the game does:
   The kit uses DSP LLE by default (**Accurate audio** in the settings window), which costs a few percent of speed.
 - Menus and the HUD are stretched in widescreen.
 
+### Game-data fixes
+
+Setup also applies small fixes to the extracted disc files (`kit\patch_data.py`). It changes a file only
+if it matches the original disc, keeps the original in `game\data-patch-backup\`, and never touches an
+extracted disc you linked in. To undo:
+`tools\python\python.exe -I kit\patch_data.py game\files --revert`.
+
+- **Gerritt waits for you (Operation Rapunzel, issue #7).** In the original game, once freed Gerritt walks
+  his whole path to the balcony without you. If you leave him to look for the painting or the clocks, he's
+  gone when you come back. Now he stops when you are more than about 15 units away or out of his sight,
+  and walks on once you are back within about 10 units and in view. This uses the game's own buddy
+  sight check (the one the buddy in level 2_1 uses), added to his script in `DATA\2\2_3\level.viv`.
+  The rest of the mission (the balcony, the objectives, the jump) is unchanged.
+
 ## How it works
 
 1. Setup unpacks a CISO to a temporary ISO if needed, extracts the disc, then checks the disc ID (GMFE69) and the SHA-256 of `files\Moh2RelGC.elf`, the real game program.
@@ -183,6 +234,21 @@ GPL-3.0 (see `LICENSE`), like ModernGekko and DolRecomp. The runtime binaries in
 
 These were built with Visual Studio 2026 (MSVC 14.51), Release with whole-program optimization
 (`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON -DENABLE_LTO=ON`, plus `/wd5049`). The MSVC runtime DLLs are Microsoft's redistributables.
+
+`runtime\OpenAL32.dll` is [OpenAL Soft](https://github.com/kcat/openal-soft) release `1.25.2` (tag commit
+`b2c48f771`), unmodified, LGPL-2 (`runtime\OpenAL32-COPYING.txt`), SHA-256
+`ce1372dabeac2083d25ee45e476665aeff7673c6e6221e9f6e05abcf9e906602`. It was built with the kit's pinned
+llvm-mingw 20260616 clang and CMake 4.5 / Ninja:
+
+```
+cmake -S openal-soft-1.25.2 -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang
+  -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++ -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres -DALSOFT_UTILS=OFF
+  -DALSOFT_EXAMPLES=OFF -DALSOFT_TESTS=OFF -DALSOFT_INSTALL=OFF -DALSOFT_NO_CONFIG_UTIL=ON -DCMAKE_SHARED_LINKER_FLAGS=-static
+cmake --build build
+```
+
+It embeds OpenAL Soft's built-in HRTF and needs only Windows' own DLLs. `tools\package.ps1 -OpenAL <build>`
+puts it and its licence into `runtime\`.
 
 Made with the help of an AI coding assistant. This is a fan project, not affiliated with or endorsed
 by Electronic Arts or Nintendo. You need your own copy of the game.
