@@ -4,7 +4,8 @@ A native Windows build of **Medal of Honor: Frontline** (GameCube, USA), made fr
 
 > **New in v0.2.6:** surround sound through [OpenAL Soft](#surround-sound-openal-soft): HRTF 3D surround on
 > headphones, or 5.1/7.1 on speakers (**Sound output** in the settings window). On PCs with two GPUs (most
-> gaming laptops, or a desktop with two cards) the game now runs on the high-performance GPU. No rebuild needed.
+> gaming laptops, or a desktop with two cards) the game now runs on the high-performance GPU. In Operation Rapunzel, Gerritt now
+> [waits for you](#game-data-fixes) instead of walking off to the balcony alone. No rebuild needed.
 >
 > **What's new in v0.2.4.** Thanks to everyone who left feedback. v0.2.4 is out and runs a lot better:
 >
@@ -192,6 +193,20 @@ Other speed work, none of which changes what the game does:
 - **Sound:** with Dolphin's faster DSP HLE this game drops sound effects (a player report, and Dolphin's wiki).
   The kit uses DSP LLE by default (**Accurate audio** in the settings window), which costs a few percent of speed.
 - Menus and the HUD are stretched in widescreen.
+
+### Game-data fixes
+
+Setup also applies small fixes to the extracted disc files (`kit\patch_data.py`). It changes a file only
+if it matches the original disc, keeps the original in `game\data-patch-backup\`, and never touches an
+extracted disc you linked in. To undo:
+`tools\python\python.exe -I kit\patch_data.py game\files --revert`.
+
+- **Gerritt waits for you (Operation Rapunzel, issue #7).** In the original game, once freed Gerritt walks
+  his whole path to the balcony without you. If you leave him to look for the painting or the clocks, he's
+  gone when you come back. Now he stops when you are more than about 15 units away or out of his sight,
+  and walks on once you are back within about 10 units and in view. This uses the game's own buddy
+  sight check (the one the buddy in level 2_1 uses), added to his script in `DATA\2\2_3\level.viv`.
+  The rest of the mission (the balcony, the objectives, the jump) is unchanged.
 
 ## How it works
 

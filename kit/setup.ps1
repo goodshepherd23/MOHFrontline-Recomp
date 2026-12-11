@@ -184,6 +184,20 @@ if ($LASTEXITCODE -ne 0 -or (Sha $dol) -ne $DolSha) { Fail 'Could not convert Mo
 Native { & robocopy.exe "$kit\user" $user /E /XC /XN /XO /NFL /NDL /NJH /NJS /NP | Out-Null }
 New-Item -ItemType Directory -Force -Path "$user\Cache\Shaders" | Out-Null   # the runtime never creates it; without it every start recompiles shaders
 
+# ---------------------------------------------------------------- game-data fixes
+# kit\patch_data.py edits the extracted disc files (Gerritt waits for the player in Operation
+# Rapunzel, issue #7); it only touches files that match the original disc and keeps a backup in
+# game\data-patch-backup. A linked (junction) extracted disc is yours, so it is left alone.
+# MOHFrontline.exe runs this setup again (no rebuild) while game\.data-patch-1 is missing.
+Step 'Game-data fixes'
+if ((Get-Item -LiteralPath "$game\files" -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    Write-Host 'Skipped: game\files links to your own extracted disc folder, which setup does not change.'
+} else {
+    Native { & $python -I "$kit\patch_data.py" "$game\files" 2>&1 | ForEach-Object { "$_" } }
+    if ($LASTEXITCODE -ne 0) { Write-Host 'A game-data fix was not applied (see above); the game runs without it.' -ForegroundColor Yellow }
+}
+Set-Content -LiteralPath "$game\.data-patch-1" -Value 'Gerritt waits for the player (issue #7)'
+
 $dll = "$module\gGMFE69_recomp.dll"
 $stamp = "$module\.kit-build"
 if (-not $Rebuild -and (Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $stamp) -and

@@ -135,7 +135,9 @@ static int find_data(void) {
 }
 
 /* module\.kit-build holds the build version setup built for (kit\build-version.txt). Kit updates
- * that do not change the build keep it, so they do not cost a rebuild. */
+ * that do not change the build keep it, so they do not cost a rebuild. game\.data-patch-1 is
+ * written by setup's game-data fixes step (kit\patch_data.py, v0.2.6); without it setup runs
+ * once more, which skips the extraction and the build and takes a few seconds. */
 static int built_for_this_kit(void) {
     wchar_t p[PATHMAX], want[64] = L"", have[64] = L"";
     swprintf(p, PATHMAX, L"%ls\\kit\\build-version.txt", root);
@@ -143,7 +145,7 @@ static int built_for_this_kit(void) {
     path(p, L"module\\.kit-build");
     if (!read_line(p, have, 64) || wcscmp(have, want)) return 0;
     return exists(L"module\\gGMFE69_recomp.dll") && exists(L"game\\sys\\main.dol") &&
-           exists(L"game\\files\\Moh2RelGC.elf");
+           exists(L"game\\files\\Moh2RelGC.elf") && exists(L"game\\.data-patch-1");
 }
 
 static int run_setup(const wchar_t *extra) {
