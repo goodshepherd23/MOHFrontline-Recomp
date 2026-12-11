@@ -1,5 +1,5 @@
 diff --git a/GXRuntime/src/core/cpu.c b/GXRuntime/src/core/cpu.c
-index 345b9602dd..5a36cf7fcd 100644
+index 345b960..5a36cf7 100644
 --- a/GXRuntime/src/core/cpu.c
 +++ b/GXRuntime/src/core/cpu.c
 @@ -141,6 +141,16 @@ bool ppc_host_call(CPUState* cpu, u32 address) {
@@ -20,7 +20,7 @@ index 345b9602dd..5a36cf7fcd 100644
      ppc_take_exception(cpu, PPC_EXC_SYSTEM_CALL, PPC_VECTOR_SYSTEM_CALL, cia + 4u, 0);
  }
 diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
-index e58579ecda..5d13300ee7 100644
+index e58579e..5d13300 100644
 --- a/Source/Core/Core/Core.cpp
 +++ b/Source/Core/Core/Core.cpp
 @@ -572,10 +572,17 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
@@ -46,7 +46,7 @@ index e58579ecda..5d13300ee7 100644
    if (!system.GetDSP().GetDSPEmulator()->Initialize(system.IsWii(),
                                                      Config::Get(Config::MAIN_DSP_THREAD)))
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
-index 7b3d845cee..1c84d94189 100644
+index 7b3d845..1c84d94 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
 +++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
 @@ -65,6 +65,39 @@ u64 StaticRecompCore::HookExternalRead(CPUState* cpu, u32 ea, u8 size)
@@ -90,10 +90,19 @@ index 7b3d845cee..1c84d94189 100644
    if (ea == 0)
      std::fprintf(stderr, "[zero-access] write size=%u guest_pc=%08x ppc_pc=%08x lr=%08x\n", size,
 diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
-index 3402fdae95..453ed2ef03 100644
+index 3402fda..833817e 100644
 --- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
 +++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
-@@ -36,6 +36,7 @@ constexpr UINT ID_SAVE_STATE = 41001;
+@@ -18,6 +18,8 @@
+ #include <chrono>
+ #include <ctime>
+ #include <filesystem>
++#include <mutex>
++#include <optional>
+ #include <string>
+ #include <vector>
+ #include <windows.h>
+@@ -36,6 +38,7 @@ constexpr UINT ID_SAVE_STATE = 41001;
  constexpr UINT ID_PAUSE = 41002;
  constexpr UINT ID_MUTE = 41003;
  constexpr UINT ID_FULLSCREEN = 41004;
@@ -101,7 +110,7 @@ index 3402fdae95..453ed2ef03 100644
  constexpr UINT ID_LOAD_STATE_FIRST = 41100;
  constexpr UINT ID_LOAD_STATE_LAST = 41199;
  
-@@ -64,6 +65,9 @@ private:
+@@ -64,11 +67,17 @@ private:
    bool CreateMenus();
    void RefreshMenu(HMENU menu);
    void SaveStateToStatesDirectory();
@@ -111,7 +120,15 @@ index 3402fdae95..453ed2ef03 100644
    void ToggleFullscreen();
    void UpdateWindowPosition();
    void ProcessEvents();
-@@ -78,6 +82,12 @@ private:
+ 
+   HWND m_hwnd{};
++  // Local change: a title set by another thread, applied by MainLoop.
++  std::mutex m_title_mutex;
++  std::optional<std::wstring> m_pending_title;
+   HMENU m_menu{};
+   HMENU m_file_menu{};
+   HMENU m_load_menu{};
+@@ -78,6 +87,12 @@ private:
    std::time_t m_last_save_time{};
    std::size_t m_save_sequence{};
    bool m_fullscreen = false;
@@ -124,15 +141,23 @@ index 3402fdae95..453ed2ef03 100644
    LONG m_windowed_style = 0;
    RECT m_windowed_rect{};
  
-@@ -89,6 +99,7 @@ private:
+@@ -89,8 +104,15 @@ private:
  
  PlatformWin32::~PlatformWin32()
  {
 +  ReleaseCursor();
    if (m_hwnd)
++  {
++    // Local change: the runtime destroys the window after the configuration system is gone, and
++    // DestroyWindow still sends messages (WM_KILLFOCUS set the emulation speed: a crash on every
++    // exit). Detach first; WndProc only handles messages while it has a platform.
++    SetWindowLongPtr(m_hwnd, GWLP_USERDATA, 0);
      DestroyWindow(m_hwnd);
++  }
  }
-@@ -120,7 +131,9 @@ bool PlatformWin32::RegisterRenderWindowClass()
+ 
+ bool PlatformWin32::RegisterRenderWindowClass()
+@@ -120,7 +142,9 @@ bool PlatformWin32::RegisterRenderWindowClass()
  
  bool PlatformWin32::CreateRenderWindow()
  {
@@ -143,7 +168,7 @@ index 3402fdae95..453ed2ef03 100644
                            m_window_x < 0 ? CW_USEDEFAULT : m_window_x,
                            m_window_y < 0 ? CW_USEDEFAULT : m_window_y, m_window_width,
                            m_window_height, nullptr, nullptr, GetModuleHandle(nullptr), this);
-@@ -144,7 +157,8 @@ bool PlatformWin32::CreateMenus()
+@@ -144,7 +168,8 @@ bool PlatformWin32::CreateMenus()
    if (!m_menu || !m_file_menu || !m_load_menu || !m_view_menu)
      return false;
  
@@ -153,7 +178,7 @@ index 3402fdae95..453ed2ef03 100644
    AppendMenuW(m_file_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(m_load_menu), L"&Load State");
    AppendMenuW(m_file_menu, MF_SEPARATOR, 0, nullptr);
    // Checked state is refreshed from the core when the menu opens, so it cannot
-@@ -229,6 +243,55 @@ void PlatformWin32::SaveStateToStatesDirectory()
+@@ -229,6 +254,55 @@ void PlatformWin32::SaveStateToStatesDirectory()
    State::SaveAs(Core::System::GetInstance(), PathToString(path));
  }
  
@@ -209,7 +234,7 @@ index 3402fdae95..453ed2ef03 100644
  void PlatformWin32::ToggleFullscreen()
  {
    if (!m_fullscreen)
-@@ -265,10 +328,12 @@ bool PlatformWin32::Init()
+@@ -265,10 +339,12 @@ bool PlatformWin32::Init()
    if (!RegisterRenderWindowClass() || !CreateRenderWindow() || !CreateMenus())
      return false;
  
@@ -223,15 +248,50 @@ index 3402fdae95..453ed2ef03 100644
    }
  
    if (Config::Get(Config::MAIN_DISABLE_SCREENSAVER))
-@@ -291,6 +356,7 @@ void PlatformWin32::MainLoop()
+@@ -280,7 +356,16 @@ bool PlatformWin32::Init()
+ 
+ void PlatformWin32::SetTitle(const std::string& string)
+ {
+-  SetWindowTextW(m_hwnd, UTF8ToWString(string).c_str());
++  std::wstring title = UTF8ToWString(string);
++  if (GetWindowThreadProcessId(m_hwnd, nullptr) == GetCurrentThreadId())
++  {
++    SetWindowTextW(m_hwnd, title.c_str());
++    return;
++  }
++  // Local change: SetWindowText from another thread waits for the window's thread. At exit that
++  // thread joins the one updating the title, and now and then both waited forever.
++  std::lock_guard lock(m_title_mutex);
++  m_pending_title = std::move(title);
+ }
+ 
+ void PlatformWin32::MainLoop()
+@@ -290,7 +375,15 @@ void PlatformWin32::MainLoop()
+     UpdateRunningFlag();
      Core::HostDispatchJobs(Core::System::GetInstance());
      ProcessEvents();
++    std::optional<std::wstring> title;
++    {
++      std::lock_guard lock(m_title_mutex);
++      title.swap(m_pending_title);
++    }
++    if (title)
++      SetWindowTextW(m_hwnd, title->c_str());
      UpdateWindowPosition();
 +    UpdateCursorLock();
  
      // TODO: Is this sleep appropriate?
      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-@@ -364,36 +430,38 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+@@ -335,6 +428,8 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+                                const LPARAM lParam)
+ {
+   PlatformWin32* platform = reinterpret_cast<PlatformWin32*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
++  if (!platform && msg != WM_NCCREATE)
++    return DefWindowProc(hwnd, msg, wParam, lParam);
+   switch (msg)
+   {
+   case WM_NCCREATE:
+@@ -364,36 +459,38 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
    break;
  
    case WM_KEYDOWN:
@@ -282,7 +342,7 @@ index 3402fdae95..453ed2ef03 100644
      {
        Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
        return 0;
-@@ -401,9 +469,45 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+@@ -401,9 +498,45 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
      break;
  
    case WM_KILLFOCUS:
@@ -329,7 +389,7 @@ index 3402fdae95..453ed2ef03 100644
      break;
  
    case WM_SYSKEYDOWN:
-@@ -429,6 +533,10 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+@@ -429,6 +562,10 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
      {
        platform->SaveStateToStatesDirectory();
      }
@@ -340,8 +400,19 @@ index 3402fdae95..453ed2ef03 100644
      else if (command == ID_PAUSE)
      {
        const bool paused = Core::GetState(system) == Core::State::Paused;
+@@ -440,7 +577,9 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+     }
+     else if (command == ID_FULLSCREEN)
+     {
+-      platform->ToggleFullscreen();
++      // Local change: tools/video_menu.cpp asks for a state (1 window, 2 fullscreen).
++      if (lParam == 0 || platform->m_fullscreen != (lParam == 2))
++        platform->ToggleFullscreen();
+     }
+     else if (command >= ID_LOAD_STATE_FIRST && command <= ID_LOAD_STATE_LAST)
+     {
 diff --git a/Source/Core/VideoCommon/CommandProcessor.cpp b/Source/Core/VideoCommon/CommandProcessor.cpp
-index 1dbf466f1c..393a109f15 100644
+index 1dbf466..393a109 100644
 --- a/Source/Core/VideoCommon/CommandProcessor.cpp
 +++ b/Source/Core/VideoCommon/CommandProcessor.cpp
 @@ -368,7 +368,10 @@ void CommandProcessorManager::GatherPipeBursted()
@@ -381,7 +452,7 @@ index 1dbf466f1c..393a109f15 100644
    bool bpInt = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed) &&
                 m_fifo.bFF_BPInt.load(std::memory_order_relaxed);
 diff --git a/Source/Core/VideoCommon/CommandProcessor.h b/Source/Core/VideoCommon/CommandProcessor.h
-index 976592c829..9391abf70d 100644
+index 976592c..9391abf 100644
 --- a/Source/Core/VideoCommon/CommandProcessor.h
 +++ b/Source/Core/VideoCommon/CommandProcessor.h
 @@ -31,9 +31,13 @@ struct SCPFifoStruct
@@ -410,3 +481,95 @@ index 976592c829..9391abf70d 100644
    std::atomic<u32> bFF_HiWatermark = 0;
  
    void Init();
+diff --git a/Source/Core/VideoCommon/PixelShaderGen.cpp b/Source/Core/VideoCommon/PixelShaderGen.cpp
+index 5ce120e..bf7685e 100644
+--- a/Source/Core/VideoCommon/PixelShaderGen.cpp
++++ b/Source/Core/VideoCommon/PixelShaderGen.cpp
+@@ -570,7 +570,28 @@ uint WrapCoord(int coord, uint wrap, int size) {{
+     out.Write(R"(
+   uint texmode0 = samp_texmode0(texmap);
+   uint texmode1 = samp_texmode1(texmap);
+-
++)");
++    if (host_config.manual_texture_sampling_anisotropic)
++    {
++      // Local change: manual sampling has no anisotropic filtering, so leave the textures that get
++      // it (see TextureCacheBase::GetSamplerState) to the host's sampler.
++      out.Write("  if ({} != 0u) {{\n"
++                "    float3 coords = float3(float(uv.x) / float(" I_TEXDIMS "[texmap].x * 128),\n"
++                "                           float(uv.y) / float(" I_TEXDIMS
++                "[texmap].y * 128), layer);\n",
++                BitfieldExtract<&SamplerState::TM0::anisotropic_filtering>("texmode0"));
++      if (host_config.backend_sampler_lod_bias)
++      {
++        out.Write("    return iround(255.0 * texture(tex, coords));\n");
++      }
++      else
++      {
++        out.Write("    return iround(255.0 * texture(tex, coords, float({}) / 256.0f));\n",
++                  BitfieldExtract<&SamplerState::TM0::lod_bias>("texmode0"));
++      }
++      out.Write("  }}\n");
++    }
++    out.Write(R"(
+   uint wrap_s = {};
+   uint wrap_t = {};
+   bool mag_linear = {} != 0u;
+diff --git a/Source/Core/VideoCommon/ShaderCache.cpp b/Source/Core/VideoCommon/ShaderCache.cpp
+index 565e4f4..57d31cc 100644
+--- a/Source/Core/VideoCommon/ShaderCache.cpp
++++ b/Source/Core/VideoCommon/ShaderCache.cpp
+@@ -429,6 +429,9 @@ void ShaderCache::CompileMissingPipelines()
+     if (!it.second.first)
+       QueuePipelineCompile(it.first, COMPILE_PRIORITY_SHADERCACHE_PIPELINE);
+   }
++  // Local change: not when they are not used (see tools/video_menu.cpp); they take minutes on D3D.
++  if (!g_ActiveConfig.UsingUberShaders())
++    return;
+   for (auto& it : m_gx_uber_pipeline_cache)
+   {
+     if (!it.second.first)
+diff --git a/Source/Core/VideoCommon/ShaderGenCommon.cpp b/Source/Core/VideoCommon/ShaderGenCommon.cpp
+index 8ad1269..f68364a 100644
+--- a/Source/Core/VideoCommon/ShaderGenCommon.cpp
++++ b/Source/Core/VideoCommon/ShaderGenCommon.cpp
+@@ -41,6 +41,9 @@ ShaderHostConfig ShaderHostConfig::GetCurrent()
+   bits.manual_texture_sampling = !g_ActiveConfig.bFastTextureSampling;
+   bits.manual_texture_sampling_custom_texture_sizes =
+       g_ActiveConfig.ManualTextureSamplingWithCustomTextureSizes();
++  bits.manual_texture_sampling_anisotropic =
++      !g_ActiveConfig.bFastTextureSampling &&
++      g_ActiveConfig.iMaxAnisotropy > AnisotropicFilteringMode::Force1x;
+   bits.backend_sampler_lod_bias = g_backend_info.bSupportsLodBiasInSampler;
+   bits.backend_dynamic_vertex_loader = g_backend_info.bSupportsDynamicVertexLoader;
+   bits.backend_vs_point_line_expand = g_ActiveConfig.UseVSForLinePointExpand();
+diff --git a/Source/Core/VideoCommon/ShaderGenCommon.h b/Source/Core/VideoCommon/ShaderGenCommon.h
+index 7d2c80f..aad4064 100644
+--- a/Source/Core/VideoCommon/ShaderGenCommon.h
++++ b/Source/Core/VideoCommon/ShaderGenCommon.h
+@@ -179,6 +179,8 @@ union ShaderHostConfig
+   BitField<27, 1, bool, u32> backend_dynamic_vertex_loader;
+   BitField<28, 1, bool, u32> backend_vs_point_line_expand;
+   BitField<29, 1, bool, u32> backend_gl_layer_in_fs;
++  // Local change: manual sampling, except for textures with an anisotropic sampler.
++  BitField<30, 1, bool, u32> manual_texture_sampling_anisotropic;
+ 
+   static ShaderHostConfig GetCurrent();
+ };
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.cpp b/Source/Core/VideoCommon/TextureCacheBase.cpp
+index c5d6096..dcb335f 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.cpp
++++ b/Source/Core/VideoCommon/TextureCacheBase.cpp
+@@ -1033,6 +1033,12 @@ SamplerState TextureCacheBase::GetSamplerState(u32 index, float custom_tex_scale
+     state.tm0.anisotropic_filtering = std::to_underlying(g_ActiveConfig.iMaxAnisotropy);
+   }
+ 
++  // Local change: with manual texture sampling, textures with an anisotropic sampler use the host's
++  // sampler (PixelShaderGen.cpp). Keep that to 3D scenes: movies, menus and the HUD are flat, gain
++  // nothing from it and have to stay exact.
++  if (!g_ActiveConfig.bFastTextureSampling && xfmem.projection.type != ProjectionType::Perspective)
++    state.tm0.anisotropic_filtering = 0;
++
+   if (state.tm0.anisotropic_filtering != 0)
+   {
+     // https://www.opengl.org/registry/specs/EXT/texture_filter_anisotropic.txt

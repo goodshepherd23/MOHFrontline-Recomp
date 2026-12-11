@@ -2,6 +2,12 @@
 
 A native Windows build of **Medal of Honor: Frontline** (GameCube, USA), made from your own disc.
 
+> **New in v0.3.0:** **ADVANCED VIDEO** in the game's own Options screen, **EXIT TO DESKTOP** in the
+> pause menu, and [cheats](#cheats) (everything unlocked, invincibility, infinite ammo) in the settings window.
+> **The cheats are on by default:** untick them there to play without. The first start after updating rebuilds the
+> game once. The two menu entries need a game set up from a disc image; setup doesn't change an extracted disc
+> folder you linked in.
+>
 > **New in v0.2.6:** surround sound through [OpenAL Soft](#surround-sound-openal-soft): HRTF 3D surround on
 > headphones, or 5.1/7.1 on speakers (**Sound output** in the settings window). On PCs with two GPUs (most
 > gaming laptops, or a desktop with two cards) the game now runs on the high-performance GPU. In Operation Rapunzel, Gerritt now
@@ -52,7 +58,7 @@ this kit only rebuild the game when the build itself changed.
 After that, a settings window opens before each start:
 
 - **Resolution:** the game's own 640 x 528 (fastest), or 2x / 3x / 4x for a sharp picture on a 1080p, 1440p
-  or 4K screen. The window itself always fills your screen; this sets how detailed the 3D picture is.
+  or 4K screen (5x to 8x for very strong GPUs). The window itself always fills your screen; this sets how detailed the 3D picture is.
 - **Graphics:** Direct3D 11 (recommended), Vulkan or OpenGL.
 - **Fullscreen** (borderless, the whole screen), **Widescreen** and **Show speed in the title bar**.
 - **Accurate audio:** Dolphin's DSP LLE, on by default. The faster HLE drops sound effects in this game. Untick it for a few percent more speed.
@@ -61,6 +67,7 @@ After that, a settings window opens before each start:
   **speakers** (stereo, 5.1 or 7.1, whatever Windows reports). See [Surround sound](#surround-sound-openal-soft).
 - **Mouse sensitivity:** how fast the mouse turns the view (1 to 10, default 5). Every step is 1.5 times
   faster than before, after players found the default sluggish; the old default is about 3 now.
+- **Cheats:** see [Cheats](#cheats).
 - **Reset controls:** puts the default controls below back.
 - **Change disc**, **Rebuild** and **Open folder**.
 
@@ -107,6 +114,32 @@ Quick saves are emulator snapshots, separate from the game's own saves on the me
 If you changed the controls in v0.1.0, press **Reset controls** in the settings window to get this layout.
 The mapping is Dolphin's, in `user\Config\GCPadNew.ini` in the game folder. The launcher updates only the
 four mouse-look lines, and only while they still use the mouse, so your own remapping is kept.
+
+### Advanced Video (in the game)
+
+Choose **ADVANCED VIDEO** in the Options screen: press right past the last entry, or left from the first. Up and
+down choose a setting, left and right change it, B goes back.
+
+Resolution (1x to 8x), anti-aliasing (MSAA or SSAA, what your GPU offers), anisotropic filtering, widescreen,
+fullscreen, V-Sync, per-pixel lighting, fog and the FPS counter change at once; the renderer changes at the next
+start. The choices are kept, in the same files the settings window uses.
+
+Anti-aliasing, per-pixel lighting and anisotropic filtering need their own set of shaders: the picture can stop
+for a moment when you change them, and with them on, an effect can appear a moment late the first time you see it.
+
+### Exit to Desktop
+
+The pause menu has a third entry, **EXIT TO DESKTOP**, to the right of QUIT (below it in 3 and 4
+player split screen). It asks first, and closes the game without
+saving the current mission.
+
+### Cheats
+
+All three are on by default; untick them in the settings window. They apply at the next start.
+
+- **Unlock everything:** every mission, gold stars, and all the bonus codes in the game's own menus. Only while
+  the game runs, but progress the game saves with it on is saved as it is then.
+- **Invincible** and **Infinite ammo:** the game's own debug flags, for the player only.
 
 ### Widescreen
 
@@ -164,7 +197,8 @@ for the first time doesn't freeze the game, and shaders the game has used before
 dropping. The game's frame rate is the GameCube game's own (it can't be raised).
 
 The game's movies use the VP6 codec, which Dolphin draws with vertical stripes unless "Manual Texture
-Sampling" is on. The kit turns it on for this game (`user\GameSettings\GMFE69.ini`).
+Sampling" is on. The kit turns it on for this game (`user\GameSettings\GMFE69.ini`). Stock Dolphin has no
+anisotropic filtering in that mode; this runtime adds it for 3D scenes and leaves movies and menus exact.
 
 Two choices trade exactness for speed:
 
@@ -208,6 +242,9 @@ extracted disc you linked in. To undo:
   and walks on once you are back within about 10 units and in view. This uses the game's own buddy
   sight check (the one the buddy in level 2_1 uses), added to his script in `DATA\2\2_3\level.viv`.
   The rest of the mission (the balcony, the objectives, the jump) is unchanged.
+- **EXIT TO DESKTOP** in the pause menu (`PauseScr.scr` in every level's `level.viv`) and **ADVANCED VIDEO** in
+  Options (`Options_Main.SCR` in `DATA\SHELL\shell.viv`). These are undone in place by `--revert`, without a
+  backup copy.
 
 ## How it works
 
@@ -229,11 +266,11 @@ GPL-3.0 (see `LICENSE`), like ModernGekko and DolRecomp. The runtime binaries in
 
 | Project | Commit | Local changes |
 |---|---|---|
-| [ExpansionPak/ModernGekko](https://github.com/ExpansionPak/ModernGekko) | `edd460a` | `patches/ModernGekko-edd460a.patch`: D3D11 backend option, speed in the title bar, PGO run fix, no mod-hook hash lookups when no mods are loaded, cached game-file hashes (start-up in seconds instead of minutes after the first run), no mod host-call hooks when no mods are loaded, a shader compilation mode set in GFX.ini is kept |
-| [ExpansionPak/RecompCore](https://github.com/ExpansionPak/RecompCore) (Dolphin fork, `vendor/dolphin`) | `10f7ac4` | `patches/RecompCore-10f7ac4.patch`: `ppc_native_region_available` stub, command FIFO fields on separate cache lines (less CPU/GPU thread contention), a leaner gather-pipe write path for the game's graphics commands, game window: mouse kept in the window (LockCursor), F5/F9 quick save/load, Tab fast-forward, Esc no longer quits, real borderless fullscreen at start without the sunken window edge, `[DSP] DSPThread` honoured instead of chosen from the core count |
-| [ExpansionPak/DolRecomp](https://github.com/ExpansionPak/DolRecomp) (`vendor/dolphin/DolRecomp`) | `1bec355` | `patches/DolRecomp-1bec355.patch`: direct cross-chunk calls enabled, fast floating point, env defaults, sparse chunk entries (`DOLRECOMP_C_SPARSE_ENTRIES=1`), C injections at guest addresses (`DOLRECOMP_C_INJECT`, used for widescreen) |
+| [ExpansionPak/ModernGekko](https://github.com/ExpansionPak/ModernGekko) | `edd460a` | `patches/ModernGekko-edd460a.patch`: D3D11 backend option, speed in the title bar, PGO run fix, no mod-hook hash lookups when no mods are loaded, cached game-file hashes (start-up in seconds instead of minutes after the first run), no mod host-call hooks when no mods are loaded, a shader compilation mode set in GFX.ini is kept, the settings behind the in-game Advanced Video screen (`tools/video_menu.cpp`) |
+| [ExpansionPak/RecompCore](https://github.com/ExpansionPak/RecompCore) (Dolphin fork, `vendor/dolphin`) | `10f7ac4` | `patches/RecompCore-10f7ac4.patch`: `ppc_native_region_available` stub, command FIFO fields on separate cache lines (less CPU/GPU thread contention), a leaner gather-pipe write path for the game's graphics commands, game window: mouse kept in the window (LockCursor), F5/F9 quick save/load, Tab fast-forward, Esc no longer quits, real borderless fullscreen at start without the sunken window edge, `[DSP] DSPThread` honoured instead of chosen from the core count, no crash or hang when the window closes, ubershaders are not rebuilt when they are not used, anisotropic filtering for 3D scenes while manual texture sampling is on |
+| [ExpansionPak/DolRecomp](https://github.com/ExpansionPak/DolRecomp) (`vendor/dolphin/DolRecomp`) | `1bec355` | `patches/DolRecomp-1bec355.patch`: direct cross-chunk calls enabled, fast floating point, env defaults, sparse chunk entries (`DOLRECOMP_C_SPARSE_ENTRIES=1`), C injections at guest addresses (`DOLRECOMP_C_INJECT`, see `kit\inject.txt`) |
 
-These were built with Visual Studio 2026 (MSVC 14.51), Release with whole-program optimization
+These were built with Visual Studio 2026 (MSVC 14.52; `dolrecomp.exe` and the time-zone shim with 14.51), Release with whole-program optimization
 (`-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON -DENABLE_LTO=ON`, plus `/wd5049`). The MSVC runtime DLLs are Microsoft's redistributables.
 
 `runtime\OpenAL32.dll` is [OpenAL Soft](https://github.com/kcat/openal-soft) release `1.25.2` (tag commit
