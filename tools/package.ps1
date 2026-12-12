@@ -15,6 +15,9 @@ param(
 if (-not $OpenALBuild) { $OpenALBuild = "$OpenAL\build" }
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+# Python's embeddable package runs the setup (kit\setup.py). Pinned; kept in dist\ between builds.
+$pyUrl = 'https://www.python.org/ftp/python/3.14.6/python-3.14.6-embed-amd64.zip'
+$pySha = 'df901e84a896ff1ee720ad03377e0c8d8c2244fda79808aeeaff6316df1cb75c'
 $version = (Get-Content -LiteralPath "$repo\kit\kit-version.txt" -Raw).Trim()
 $stage = "$repo\dist\stage"
 $zip = "$repo\dist\MOHFrontline-Recomp-v$version-windows-x64.zip"
@@ -46,6 +49,27 @@ foreach ($dir in 'patches', 'tzshim', 'launcher') { Copy-Item -LiteralPath "$rep
 Copy-Item -LiteralPath "$repo\README.md", "$repo\LICENSE" -Destination $stage
 Get-ChildItem -LiteralPath "$stage\kit" -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
 
+$pyZip = "$repo\dist\$($pyUrl.Split('/')[-1])"
+if (-not (Test-Path -LiteralPath $pyZip)) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest $pyUrl -OutFile $pyZip -UseBasicParsing
+}
+if ((Get-FileHash -LiteralPath $pyZip -Algorithm SHA256).Hash -ne $pySha) { throw "$pyZip failed its checksum" }
+Expand-Archive -LiteralPath $pyZip -DestinationPath "$stage\kit\python"
+
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
-Compress-Archive -Path "$stage\*" -DestinationPath $zip
+# Not Compress-Archive: Windows PowerShell's writes "\" in the names, which some Linux tools take literally.
+$py = @"
+import os, sys, zipfile
+stage, out = sys.argv[1:]
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for folder, dirs, files in os.walk(stage):
+        dirs.sort()
+        for f in sorted(files):
+            path = os.path.join(folder, f)
+            z.write(path, os.path.relpath(path, stage).replace(os.sep, '/'))
+"@
+Set-Content -LiteralPath "$repo\dist\makezip.py" -Value $py -Encoding ASCII
+& "$stage\kit\python\python.exe" -I "$repo\dist\makezip.py" $stage $zip
+if ($LASTEXITCODE -ne 0) { throw 'zip failed' }
 Get-Item -LiteralPath $zip | Select-Object Name, Length

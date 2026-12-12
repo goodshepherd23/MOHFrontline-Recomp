@@ -35,7 +35,7 @@ your disc.
 
 ## What you need
 
-- Windows 10 or 11, 64-bit.
+- Windows 10 or 11, 64-bit. Linux with Proton may work too, see [Linux and Steam Deck](#linux-and-steam-deck-experimental).
 - **Medal of Honor: Frontline, USA release (GMFE69)**. Either:
   - a disc image as **.iso**, **.gcm** or **.ciso**, or
   - a disc extracted with Dolphin (right-click the game > Properties > Filesystem > Extract Entire Disc).
@@ -45,7 +45,7 @@ your disc.
   game > Convert File > Format: ISO. Other regions and revisions are refused, because the recompiled
   program and its tuning are for this exact file.
 - About 3 GB of free space (2 GB if you point it at an extracted disc) and an internet connection the
-  first time. Setup downloads a portable clang (llvm-mingw) and Python, both pinned and checksum-verified.
+  first time. Setup downloads a portable clang (llvm-mingw), pinned and checksum-verified.
 
 ## Playing
 
@@ -76,6 +76,14 @@ window back. `MOHFrontline.exe --setup` and `--rebuild` still work too.
 
 Your settings and saves stay in the folder you chose, so updating the app keeps them. To keep everything in
 the app folder instead, put an empty `portable.txt` next to `MOHFrontline.exe`.
+
+### Linux and Steam Deck (experimental)
+
+Since v0.3.1 setup no longer needs PowerShell, which Wine and Proton only have as a placeholder, so it can also
+build the game there. Run `MOHFrontline.exe` with Proton and choose your disc as on Windows; your Linux files are
+under drive `Z:`. This was tested from setup to the first mission with GE-Proton11-18 on a PC without a graphics
+card, **not on a real Steam Deck**. Please report how it runs for you. The first start prepares shaders and can take
+several minutes.
 
 ### Controls
 
@@ -234,8 +242,10 @@ Other speed work, none of which changes what the game does:
 
 Setup also applies small fixes to the extracted disc files (`kit\patch_data.py`). It changes a file only
 if it matches the original disc, keeps the original in `game\data-patch-backup\`, and never touches an
-extracted disc you linked in. To undo:
-`tools\python\python.exe -I kit\patch_data.py game\files --revert`.
+extracted disc you linked in. To undo, open a
+Command Prompt in the app folder (the one with `MOHFrontline.exe`) and give the full path of `game\files` in the
+folder you installed to (**Open folder** in the settings window shows it), for example
+`kit\python\python.exe -I kit\patch_data.py "%LOCALAPPDATA%\MOHFrontline-Recomp\game\files" --revert`.
 
 - **Gerritt waits for you (Operation Rapunzel, issue #7).** In the original game, once freed Gerritt walks
   his whole path to the balcony without you. If you leave him to look for the painting or the clocks, he's
@@ -267,7 +277,8 @@ the runtime at start. The wrapper supplies a zone name instead.
 
 ## Source and license
 
-GPL-3.0 (see `LICENSE`), like ModernGekko and DolRecomp. The runtime binaries in `runtime\` are built from:
+GPL-3.0 (see `LICENSE`), like ModernGekko and DolRecomp. `kit\python\` is Python 3.14.6's official embeddable
+package from python.org, unmodified (its licence is `kit\python\LICENSE.txt`); it runs the setup, `kit\setup.py`. The runtime binaries in `runtime\` are built from:
 
 | Project | Commit | Local changes |
 |---|---|---|

@@ -6,7 +6,7 @@
  * %LOCALAPPDATA%\MOHFrontline-Recomp\location.txt. A file named portable.txt beside
  * MOHFrontline.exe keeps everything in the app folder instead.
  *
- * 1. Runs kit\setup.ps1 when the game has not been built for this kit's build inputs yet (it asks
+ * 1. Runs kit\setup.py (with the Python in kit\python) when the game has not been built for this kit's build inputs yet (it asks
  *    for the disc the first time).
  * 2. Shows a settings window (resolution, graphics, fullscreen, widescreen, controls), unless the
  *    player turned it off; holding Shift while starting shows it again.
@@ -151,18 +151,22 @@ static int game_built(void) {
 static int built_for_this_kit(void) { return game_built() && exists(L"game\\.data-patch-3"); }
 
 static int run_setup(const wchar_t *extra) {
-    static wchar_t cmd[3 * PATHMAX];
+    static wchar_t cmd[5 * PATHMAX];
+    static wchar_t python[PATHMAX];
     STARTUPINFOW si = {0}; PROCESS_INFORMATION pi = {0}; si.cb = sizeof si;
+    si.lpTitle = L"Medal of Honor: Frontline setup";
+    swprintf(python, PATHMAX, L"%ls\\kit\\python\\python.exe", root);
     swprintf(cmd, sizeof cmd / sizeof *cmd,
-        L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%ls\\kit\\setup.ps1\" -Root \"%ls\" -Data \"%ls\" %ls",
-        root, root, data, extra);
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, root, &si, &pi)) {
-        fail(L"Could not start the setup (PowerShell is required)."); return 0;
+        L"\"%ls\" -I -X utf8 \"%ls\\kit\\setup.py\" --root \"%ls\" --data \"%ls\" %ls",
+        python, root, root, data, extra);
+    if (!CreateProcessW(python, cmd, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, root, &si, &pi)) {
+        swprintf(cmd, PATHMAX, L"Could not start the setup:\n%ls\n\nReinstall Medal of Honor: Frontline.", python);
+        fail(cmd); return 0;
     }
     CloseHandle(pi.hThread);
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess);
-    if (code) {
+    if (code && code != 2) {   /* 2: another setup is running, and this one has said so */
         swprintf(cmd, PATHMAX, L"Setup did not finish. The details are in\n%ls\\setup.log\n\nRun Medal of Honor: Frontline again to retry.", data);
         fail(cmd);
     }
@@ -635,8 +639,8 @@ int WINAPI wWinMain(HINSTANCE a, HINSTANCE b, PWSTR args, int show) {
     path(game_ini, L"user\\GameSettings\\GMFE69.ini");
 
     int shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-    if (wcsstr(args, L"--rebuild")) { if (!run_setup(L"-Rebuild")) return 1; }
-    else if (wcsstr(args, L"--setup")) { if (!run_setup(L"-ChooseDisc")) return 1; }
+    if (wcsstr(args, L"--rebuild")) { if (!run_setup(L"--rebuild")) return 1; }
+    else if (wcsstr(args, L"--setup")) { if (!run_setup(L"--choose-disc")) return 1; }
     else if (!built_for_this_kit()) { if (!run_setup(L"")) return 1; }
     {
         wchar_t src[PATHMAX], dst[PATHMAX];
@@ -651,9 +655,9 @@ int WINAPI wWinMain(HINSTANCE a, HINSTANCE b, PWSTR args, int show) {
         if (choice == CHOICE_QUIT) return 0;
         if (choice == CHOICE_PLAY) break;
         if (choice == CHOICE_DISC) {
-            run_setup(L"-ChooseDisc");   /* cancelling the picker keeps the current disc */
+            run_setup(L"--choose-disc");   /* cancelling the picker keeps the current disc */
         } else if (choice == CHOICE_REBUILD) {
-            run_setup(L"-Rebuild");
+            run_setup(L"--rebuild");
         }
         shift = 1;   /* back to the window after a disc change or rebuild */
     }
