@@ -135,7 +135,7 @@ static int find_data(void) {
 }
 
 /* module\.kit-build holds the build version setup built for (kit\build-version.txt). Kit updates
- * that do not change the build keep it, so they do not cost a rebuild. game\.data-patch-2 is
+ * that do not change the build keep it, so they do not cost a rebuild. game\.data-patch-3 is
  * written by setup's game-data fixes step (kit\patch_data.py, v0.2.6); without it setup runs
  * once more, which skips the extraction and the build and takes a few seconds. */
 static int game_built(void) {
@@ -148,7 +148,7 @@ static int game_built(void) {
            exists(L"game\\files\\Moh2RelGC.elf");
 }
 
-static int built_for_this_kit(void) { return game_built() && exists(L"game\\.data-patch-2"); }
+static int built_for_this_kit(void) { return game_built() && exists(L"game\\.data-patch-3"); }
 
 static int run_setup(const wchar_t *extra) {
     static wchar_t cmd[3 * PATHMAX];
@@ -264,9 +264,9 @@ static void load_settings(HWND w) {
     SendDlgItemMessageW(w, ID_SOUND, CB_SETCURSEL, sound_choice(), 0);
     SendDlgItemMessageW(w, ID_MOUSE, TBM_SETRANGE, TRUE, MAKELPARAM(1, 10));
     SendDlgItemMessageW(w, ID_MOUSE, TBM_SETPOS, TRUE, mouse_sensitivity());
-    check(w, ID_UNLOCK, ini_bool(launcher_ini, L"Cheats", L"UnlockAll", 1));
-    check(w, ID_INVINCIBLE, ini_bool(launcher_ini, L"Cheats", L"Invincible", 1));
-    check(w, ID_AMMO, ini_bool(launcher_ini, L"Cheats", L"InfiniteAmmo", 1));
+    check(w, ID_UNLOCK, ini_bool(launcher_ini, L"Cheats", L"UnlockAll", 0));
+    check(w, ID_INVINCIBLE, ini_bool(launcher_ini, L"Cheats", L"Invincible", 0));
+    check(w, ID_AMMO, ini_bool(launcher_ini, L"Cheats", L"InfiniteAmmo", 0));
 }
 
 static void save_settings(HWND w) {
@@ -585,10 +585,10 @@ static int play(const wchar_t *args) {
         SetEnvironmentVariableW(L"MOHF_WIDESCREEN", wide ? L"1" : NULL);
     }
     /* Cheats (kit\inject.txt): the game's own unlock-everything, and its debug god mode and
-     * no-clip-decrement flags, like the Action Replay codes. */
-    SetEnvironmentVariableW(L"MOHF_UNLOCK_ALL", ini_bool(launcher_ini, L"Cheats", L"UnlockAll", 1) ? L"1" : NULL);
-    SetEnvironmentVariableW(L"MOHF_INVINCIBLE", ini_bool(launcher_ini, L"Cheats", L"Invincible", 1) ? L"1" : NULL);
-    SetEnvironmentVariableW(L"MOHF_INFINITE_AMMO", ini_bool(launcher_ini, L"Cheats", L"InfiniteAmmo", 1) ? L"1" : NULL);
+     * no-clip-decrement flags, like the Action Replay codes. Off until chosen. */
+    SetEnvironmentVariableW(L"MOHF_UNLOCK_ALL", ini_bool(launcher_ini, L"Cheats", L"UnlockAll", 0) ? L"1" : NULL);
+    SetEnvironmentVariableW(L"MOHF_INVINCIBLE", ini_bool(launcher_ini, L"Cheats", L"Invincible", 0) ? L"1" : NULL);
+    SetEnvironmentVariableW(L"MOHF_INFINITE_AMMO", ini_bool(launcher_ini, L"Cheats", L"InfiniteAmmo", 0) ? L"1" : NULL);
     BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, dir, &si, &pi);
     if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
     if (in != INVALID_HANDLE_VALUE) CloseHandle(in);

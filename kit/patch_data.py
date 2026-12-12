@@ -37,7 +37,13 @@ Fix 3 -- "ADVANCED VIDEO" in the Options screen
   forwards the buttons as UI message 0x7F02; kit\\inject.txt fills in its text and the runtime
   (MOHF_VideoMenu) holds the settings. See patch_options_screen below.
 
-Unlike fix 1, fixes 2 and 3 are checked and undone per archive member, so they stack with other fixes.
+Fix 4 -- Xbox button prompts
+  The button pictures in every level.viv and in shell.viv, drawn here for an Xbox controller with the
+  kit's mapping (kit\\user\\Config\\GCPadNew.ini): the GameCube's A, B, X, Y are A, X, B, Y there. The
+  control pad keeps its shape and loses its GameCube tint. "B Button" in the Memory Card messages
+  becomes "X Button". Originals are kept in data-patch-backup\\prompts\\, named by their SHA-256.
+
+Unlike fix 1, fixes 2 to 4 are checked and undone per archive member, so they stack with other fixes.
 """
 import glob, hashlib, os, shutil, struct, sys, time
 
@@ -402,6 +408,177 @@ OPTIONS_FIX = MemberFix(
     '6b64c6244d7b12503fc9a7e7f116d781f292173f5deab11da85c70761703d365', '9ac472caf60be5926d3d15a41b3dc64baa39c263715d2a9881ed3e3f0b7ace18', patch_options_screen, [(0x3, '1700000030'), (0x210b, '00000021a4'), (0x391f, '05'), (0x3932, '05'), (0x3947, '5500000074ff'), (0x3c4e, '3b68'), (0x3cbb, '3ae5')])
 
 
+# ------------------------------------------------------------------ button pictures
+# A .gsh holds one picture: pixels from 0x40, in the GameCube's CMPR format (8x8 tiles of four 4x4
+# blocks; a block is two RGB565 colors and 2 bits per pixel, and color 3 is transparent when the
+# first color is not the greater one).
+PIXELS, BUTTON_SIZE = 0x40, 40
+LETTERS = {  # strokes, as (x0, y0, x1, y1) around the middle of the button, y down; the B has its bows too
+    'A': [(-6.5, 8, 0, -8), (0, -8, 6.5, 8), (-4, 3, 4, 3)],
+    'B': [(-4.5, -8, -4.5, 8), (-4.5, -8, 1, -8), (-4.5, -.5, 1.5, -.5), (-4.5, 8, 1.5, 8)],
+    'X': [(-6, -8, 6, 8), (-6, 8, 6, -8)],
+    'Y': [(-6.5, -8, 0, 0), (6.5, -8, 0, 0), (0, 0, 0, 8)],
+}
+BOWS = {'B': [(1, -4.25, 3.75), (1.5, 3.75, 4.25)]}             # right halves of circles: x, y, radius
+BUTTONS = {'A': (22, 136, 40), 'B': (200, 30, 36), 'X': (24, 92, 190), 'Y': (222, 160, 16)}
+
+
+def to565(c): return (c[0] * 31 + 127) // 255 << 11 | (c[1] * 63 + 127) // 255 << 5 | (c[2] * 31 + 127) // 255
+def from565(v):
+    r, g, b = v >> 11, v >> 5 & 63, v & 31
+    return r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2
+
+
+def draw_button(letter):
+    """40x40 pixels, None where transparent; 4x4 samples per pixel."""
+    def white(x, y):
+        for x0, y0, x1, y1 in LETTERS[letter]:
+            dx, dy = x1 - x0, y1 - y0
+            t = max(0, min(1, ((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy)))
+            if (x - x0 - t * dx) ** 2 + (y - y0 - t * dy) ** 2 <= 3.2: return True
+        return any(x >= bx and (r - 1.8) ** 2 <= (x - bx) ** 2 + (y - by) ** 2 <= (r + 1.8) ** 2
+                   for bx, by, r in BOWS.get(letter, ()))
+    base, out = BUTTONS[letter], []
+    for py in range(BUTTON_SIZE):
+        for px in range(BUTTON_SIZE):
+            total, n = [0, 0, 0], 0
+            for s in range(16):
+                x, y = px - 19.5 + (s % 4 - 1.5) / 4, py - 19.5 + (s // 4 - 1.5) / 4
+                d = x * x + y * y
+                if d > 19.6 * 19.6: continue
+                if white(x, y): c = (255, 255, 255)
+                elif d > 17.6 * 17.6: c = [v * 45 // 100 for v in base]                  # dark rim
+                else: c = [min(255, int(v * (1.12 - y * 0.014))) for v in base]          # lit from above
+                n += 1; total = [a + b for a, b in zip(total, c)]
+            out.append(tuple(v // n for v in total) if n >= 8 else None)
+    return out
+
+
+def encode_block(px):
+    solid = [p for p in px if p is not None]
+    if not solid: return struct.pack('>HHI', 0, 1, 0xffffffff)
+    clear, colors, best = len(solid) < 16, sorted({to565(p) for p in solid}), None
+    if len(colors) == 1: colors = sorted((colors[0], colors[0] ^ 1))
+    for i, lo in enumerate(colors):
+        for hi in colors[i + 1:]:
+            a, b = (lo, hi) if clear else (hi, lo)
+            ca, cb = from565(a), from565(b)
+            if clear: pal = [ca, cb, tuple((x + y) // 2 for x, y in zip(ca, cb))]
+            else: pal = [ca, cb] + [tuple((x * k + y * (3 - k)) // 3 for x, y in zip(ca, cb)) for k in (2, 1)]
+            err = bits = 0
+            for p in px:
+                e, k = (0, 3) if p is None else min((sum((x - y) ** 2 for x, y in zip(p, c)), k) for k, c in enumerate(pal))
+                err += e; bits = bits << 2 | k
+            if best is None or err < best[0]: best = err, struct.pack('>HHI', a, b, bits)
+    return best[1]
+
+
+def button_picture(letter):
+    def build(d):
+        assert struct.unpack_from('>HH', d, 0x34) == (BUTTON_SIZE, BUTTON_SIZE) and d[0x30] == 0x1e
+        px, out = draw_button(letter), b''
+        for ty in range(0, BUTTON_SIZE, 8):
+            for tx in range(0, BUTTON_SIZE, 8):
+                for by, bx in ((0, 0), (0, 4), (4, 0), (4, 4)):
+                    out += encode_block([px[(ty + by + i // 4) * BUTTON_SIZE + tx + bx + i % 4] for i in range(16)])
+        return d[:PIXELS] + out + d[PIXELS + len(out):]
+    return build
+
+
+def without_tint(d):
+    """The same picture in grays."""
+    assert d[0x30] == 0x1e
+    w_, h_ = struct.unpack_from('>HH', d, 0x34); b = bytearray(d)
+    for o in range(PIXELS, PIXELS + (-(-w_ // 8) * -(-h_ // 8)) * 32, 8):
+        c0, c1, bits = struct.unpack_from('>HHI', b, o)
+        gray = lambda v: to565([(54 * v[0] + 183 * v[1] + 19 * v[2]) >> 8] * 3)
+        g0, g1 = gray(from565(c0)), gray(from565(c1))
+        if c0 > c1 and g0 <= g1:                              # keep the block's kind: no transparent pixels
+            if g0 == g1: g0, g1, bits = (g0, g0 - 1, 0) if g0 else (1, 0, 0x55555555)
+            else: g0, g1, bits = g1, g0, bits ^ 0x55555555
+        elif c0 <= c1 and g0 > g1:                            # ... or keep them (3 stays 3, 2 stays 2)
+            swap = ~(bits >> 1) & 0x55555555; g0, g1, bits = g1, g0, bits ^ swap
+        struct.pack_into('>HHI', b, o, g0, g1, bits)
+    return bytes(b)
+
+
+def card_messages(d):
+    for old, new in ((b'the B Button', b'the X Button'), (b'press the B\0', b'press the X\0'), (b'\0B Button to delete', b'\0X Button to delete')):
+        assert old in d; d = d.replace(old, new)
+    return d
+
+
+class PromptFix:
+    """Whole members of the archives; `members` maps an original's SHA-256 to its name, the new SHA-256
+    and how to make it. The sizes stay the same. Two originals (the A button of the levels and the one
+    of shell.viv) become the same picture; SHELL_A says which one shell.viv gets back."""
+    SHELL_A = '257e6cd8840ba6e82e9263c16f44c4d8d7be199ed9c7efe11dac38ee235b99b9'
+    def __init__(self, name, files, members):
+        self.name, self.files, self.members = name, files, members
+        self.done = {m[1]: h for h, m in members.items() if h != self.SHELL_A}
+
+    def apply(self, viv, want, backup, save=False):
+        """As MemberFix.apply; also None when an original to put back is missing."""
+        single = viv[:2] != b'\xc0\xfb'                        # DATA\chars.bum is also there by itself
+        hs, ents = (0, [[b'chars.bum', viv, 0]]) if single else viv_read(viv)
+        names = {m[0] for m in self.members.values()}; changed = False
+        shell = any(e[0] == b'Options_Main.SCR' for e in ents)
+        for e in ents:
+            if e[0] not in names: continue
+            h = sha(e[1]); m = self.members.get(h)
+            if want and m:
+                new = m[2](e[1])
+                if sha(new) != m[1] or len(new) != len(e[1]): return None
+                f = os.path.join(backup, h)
+                if save and not os.path.exists(f): os.makedirs(backup, exist_ok=True); write(f, e[1])
+            elif not want and h in self.done:
+                old = self.SHELL_A if shell and e[0] == b'X_button.gsh' else self.done[h]
+                f = os.path.join(backup, old)
+                if not os.path.exists(f): return None
+                new = open(f, 'rb').read()
+                if sha(new) != old: return None
+            elif m or h in self.done: continue
+            else: return None
+            e[1] = new; changed = True
+        if not changed: return viv
+        out = ents[0][1] if single else viv_write(hs, ents)
+        return out if len(out) == len(viv) else None
+
+
+PROMPT_FIX = PromptFix('Xbox button prompts', (r'DATA\*\*\level.viv', r'DATA\SHELL\shell.viv', r'DATA\chars.bum'), {
+    '9be01c159cf0e34f0874bd9de7b1c5ac163d1871b7f89e9373e5f379b18926d1': (
+        b'Cir_button.gsh', 'fd9804d6706d90555003a228323631dc4c8d0cd8cd15aae91bd4fd9c0484fb1a', button_picture('B')),
+    'b8da0c2ff7493d93c032689dd0ce9b4431c8fb8fb6379eff61177e793c2cd5f3': (
+        b'Tri_button.gsh', '374a49af2b9829816c1a777a551bdec4aacb335446df0a0a9798cce5934dfb09', button_picture('X')),
+    '18e4ed8fcdf72c3f25d8c6da406363fd4ce67a35334391445673e0f396bdbc84': (
+        b'Squ_button.gsh', '9691ae6aaad16af0a8c1fed94e5afd9a0bf07a0445e244b6a5ce5d6fc014979d', button_picture('Y')),
+    '257e6cd8840ba6e82e9263c16f44c4d8d7be199ed9c7efe11dac38ee235b99b9': (
+        b'X_button.gsh', 'beb06cf5f277c8d09c002d0682a10f5f6c9f33cb8824f4cfb05f4e6107f0174d', button_picture('A')),
+    '422ea63d6c512acc12cfd20d4db5757a754e3d54f2d995d3f1f8ea7dea0a8de5': (
+        b'X_button.gsh', 'beb06cf5f277c8d09c002d0682a10f5f6c9f33cb8824f4cfb05f4e6107f0174d', button_picture('A')),
+    'e37fa0461de8468dd592fc9196a5a49b63fe476cb966addd842e408a2e4ca04a': (
+        b'DPad_blank.gsh', '4dba55358891758e7a6357fffcd8ac12d3edea190a3e3fbbc357b4751275036a', without_tint),
+    'e36b94298efe5cc36f5f6aee8da5d60ea7cb2e32dd50480dcd6795b93ec9511b': (
+        b'DPad_UpHL.gsh', '32aabad462bddfd482c7b637b71f8619a180d7499d32b37aeaedf237b1faacaf', without_tint),
+    '01aa4aabe93867efade2616d12b0135666c96e679ed43a1867f06098b1dfe711': (
+        b'DPad_DownHL.gsh', 'f54f1e25f6912a3ee1afaf7bb9b036117777457a0058df4f61386b57849d2bec', without_tint),
+    '5a8f8b0c565237d93471a16ef12eda0d380a58349a294b1c2ad90ee625656423': (
+        b'DPad_LeftHL.gsh', '60272c4b6e7108ae0942bcda861f122c9064bf6d5c616b8a2274906674287579', without_tint),
+    '9e4a35bfe01c941bd318b749312f6db02e686ac81279d0efc0788af226ca1733': (
+        b'DPad_RightHL.gsh', '68907a1e23d146ea09dff9148b3a124d1f1c206e7298e416701c01322fbdcea3', without_tint),
+    '71a4cc9261630569ea50271358f68165c8d58f2a5633d1d13541fa3cd40e7b8e': (
+        b'DPad_Up.gsh', 'd36433d4479d41a671164ff66b513c6c5b860a733cbc7ba054cf208980f37386', without_tint),
+    'c61e4abbee23da5b38700d8b877e24f6f1106c69b996d3f93cf5e266e0e6393f': (
+        b'DPad_Down.gsh', '4f5e10ee5092b12bb022e27be3a788edce03d2040eb5d4c266569e5ddf0a7ee4', without_tint),
+    '1a246af0aba70f84f0d89ba4050050d5dbaaa7dd7d79219c4568ee615c74f522': (
+        b'DPad_Left.gsh', '016aa5994f35ae7b226c1e006de5a8d7d736056a227d8186ec0422cc712c9953', without_tint),
+    'ae7863d13a5f7fe5e9840d52a9fb7c3f7d64797fe1f0f03d19157e3d1e886c90': (
+        b'DPad_Right.gsh', '88d9acf8758bcdfc3d7239c6f6d2bcedeca961fda3fcdfa79da95c6557c20519', without_tint),
+    'd87fb242e96fd390b10742cebecae9a153da7b4e2be19b3345327f4957b2ac2f': (
+        b'chars.bum', 'c399f4dcdb8d153c5c1c5aef2192c9e86bce9bdc5a5a2e62b94be82287ab5ab4', card_messages),
+})
+
+
 # ------------------------------------------------------------------ the fixes
 def fix_gerritt(viv):
     hs, ents = viv_read(viv)
@@ -436,12 +613,14 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(args) != 1: print(__doc__); return 2
     files = os.path.abspath(args[0]); backup = os.path.join(os.path.dirname(files), 'data-patch-backup')
+    prompts = os.path.join(backup, 'prompts')
     revert, check = '--revert' in sys.argv, '--check' in sys.argv
     bad = 0
     for name, rel, orig, done, fn in FIXES:
         f = os.path.join(files, rel); b = os.path.join(backup, rel)
         raw = open(f, 'rb').read()
-        data = PAUSE_FIX.apply(raw, False) or raw      # hashes are of the file without the pause-menu fix
+        data = PROMPT_FIX.apply(raw, False, prompts) or raw   # hashes are of the file without the other fixes
+        data = PAUSE_FIX.apply(data, False) or data
         h = sha(data)
         if revert:
             if h == done and os.path.exists(b) and sha(open(b, 'rb').read()) == orig:
@@ -459,10 +638,12 @@ def main():
         print('applied:', name)
 
     what = 'would change' if check else 'reverted in' if revert else 'applied to'
-    for fix in PAUSE_FIX, OPTIONS_FIX:
+    for fix in PAUSE_FIX, OPTIONS_FIX, PROMPT_FIX:
         changed = same = 0
-        for f in sorted(glob.glob(os.path.join(glob.escape(files), fix.files))):
-            data = open(f, 'rb').read(); new = fix.apply(data, not revert)
+        many = fix is PROMPT_FIX; patterns = fix.files if many else (fix.files,)
+        for f in sorted(f for p in patterns for f in glob.glob(os.path.join(glob.escape(files), p))):
+            data = open(f, 'rb').read()
+            new = fix.apply(data, not revert, prompts, not check) if many else fix.apply(data, not revert)
             if new is None: print('SKIPPED (not the original screen):', fix.name, os.path.relpath(f, files)); bad += 1
             elif new == data: same += 1
             else:

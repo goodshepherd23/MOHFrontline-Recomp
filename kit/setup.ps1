@@ -186,9 +186,9 @@ New-Item -ItemType Directory -Force -Path "$user\Cache\Shaders" | Out-Null   # t
 
 # ---------------------------------------------------------------- game-data fixes
 # kit\patch_data.py edits the extracted disc files (Gerritt waits for the player in Operation
-# Rapunzel, issue #7; EXIT TO DESKTOP in the pause menu; ADVANCED VIDEO in Options); it only
+# Rapunzel, issue #7; EXIT TO DESKTOP in the pause menu; ADVANCED VIDEO in Options; Xbox button prompts); it only
 # touches files that match the original disc and keeps a backup in game\data-patch-backup. A linked (junction) extracted disc is yours, so it is left alone.
-# MOHFrontline.exe runs this setup again (no rebuild) while game\.data-patch-2 is missing.
+# MOHFrontline.exe runs this setup again (no rebuild) while game\.data-patch-3 is missing.
 # It stays missing when a file could not be read or written (exit code 3), so the next start tries again.
 $fixed = $true
 Step 'Game-data fixes'
@@ -199,8 +199,8 @@ if ((Get-Item -LiteralPath "$game\files" -Force).Attributes -band [IO.FileAttrib
     $fixed = $LASTEXITCODE -ne 3
     if ($LASTEXITCODE -ne 0) { Write-Host 'A game-data fix was not applied (see above); the game runs without it.' -ForegroundColor Yellow }
 }
-if ($fixed) { Set-Content -LiteralPath "$game\.data-patch-2" -Value 'Gerritt waits for the player (issue #7), Exit to Desktop, Advanced Video' }
-else { Remove-Item -LiteralPath "$game\.data-patch-2" -ErrorAction SilentlyContinue }
+if ($fixed) { Set-Content -LiteralPath "$game\.data-patch-3" -Value 'Gerritt waits for the player (issue #7), Exit to Desktop, Advanced Video, Xbox button prompts' }
+else { Remove-Item -LiteralPath "$game\.data-patch-3" -ErrorAction SilentlyContinue }
 
 $dll = "$module\gGMFE69_recomp.dll"
 $stamp = "$module\.kit-build"

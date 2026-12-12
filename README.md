@@ -4,8 +4,8 @@ A native Windows build of **Medal of Honor: Frontline** (GameCube, USA), made fr
 
 > **New in v0.3.0:** **ADVANCED VIDEO** in the game's own Options screen, **EXIT TO DESKTOP** in the
 > pause menu, and [cheats](#cheats) (everything unlocked, invincibility, infinite ammo) in the settings window.
-> **The cheats are on by default:** untick them there to play without. The first start after updating rebuilds the
-> game once. The two menu entries need a game set up from a disc image; setup doesn't change an extracted disc
+> The cheats are off until you tick them there. The menus show Xbox buttons. The first start after updating
+> rebuilds the game once. The two menu entries and the Xbox buttons need a game set up from a disc image; setup doesn't change an extracted disc
 > folder you linked in.
 >
 > **New in v0.2.6:** surround sound through [OpenAL Soft](#surround-sound-openal-soft): HRTF 3D surround on
@@ -124,8 +124,9 @@ Resolution (1x to 8x), anti-aliasing (MSAA or SSAA, what your GPU offers), aniso
 fullscreen, V-Sync, per-pixel lighting, fog and the FPS counter change at once; the renderer changes at the next
 start. The choices are kept, in the same files the settings window uses.
 
-Anti-aliasing, per-pixel lighting and anisotropic filtering need their own set of shaders: the picture can stop
-for a moment when you change them, and with them on, an effect can appear a moment late the first time you see it.
+Anti-aliasing, per-pixel lighting, anisotropic filtering and a resolution above the original need their own set of
+shaders: the picture can stop for a moment when you change them, and after that an effect can appear a moment late the
+first time you see it.
 
 ### Exit to Desktop
 
@@ -135,7 +136,7 @@ saving the current mission.
 
 ### Cheats
 
-All three are on by default; untick them in the settings window. They apply at the next start.
+All three are off by default; tick them in the settings window. They apply at the next start.
 
 - **Unlock everything:** every mission, gold stars, and all the bonus codes in the game's own menus. Only while
   the game runs, but progress the game saves with it on is saved as it is then.
@@ -245,6 +246,10 @@ extracted disc you linked in. To undo:
 - **EXIT TO DESKTOP** in the pause menu (`PauseScr.scr` in every level's `level.viv`) and **ADVANCED VIDEO** in
   Options (`Options_Main.SCR` in `DATA\SHELL\shell.viv`). These are undone in place by `--revert`, without a
   backup copy.
+- **Xbox button prompts** in the menus: the A, B, X and Y pictures are drawn by the script for an Xbox controller
+  with the kit's layout, so "go back" (the GameCube's B) shows **X**. The control pad loses its GameCube tint, and
+  the Memory Card messages say "X Button" where they said "B Button". The pictures of a whole GameCube
+  controller on the Controller screens are unchanged.
 
 ## How it works
 

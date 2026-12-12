@@ -262,10 +262,10 @@ index af1c2a5..4b984de 100644
    std::cout << "\n[3/6] Collecting raw profiles\n";
 diff --git a/tools/video_menu.cpp b/tools/video_menu.cpp
 new file mode 100644
-index 0000000..0094d7d
+index 0000000..f258926
 --- /dev/null
 +++ b/tools/video_menu.cpp
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,366 @@
 +// Local addition: the settings behind the in-game "Advanced Video" screen.
 +//
 +// The recompiled game module draws the screen with the game's own menu system and calls
@@ -279,6 +279,7 @@ index 0000000..0094d7d
 +#include <cstdio>
 +#include <cstring>
 +#include <iterator>
++#include <optional>
 +#include <string>
 +#include <vector>
 +
@@ -380,10 +381,47 @@ index 0000000..0094d7d
 +  return window && !(GetWindowLongW(window, GWL_STYLE) & WS_CAPTION);
 +}
 +
-+// Ubershaders draw what has no shader of its own yet, but each combination of these three settings
-+// needs its own set, which takes minutes to compile with Direct3D. Only the combination the kit
-+// ships with (compiled at the first start) uses them. With the others a new effect appears a
-+// moment late the first time instead.
++// Ubershaders draw what has no shader of its own yet, but each combination of these settings needs
++// its own set, which takes minutes to compile with Direct3D while the picture stands still. So only
++// the combination the game started with uses them, as those were compiled before the first picture.
++// With the others a new effect appears a moment late the first time instead.
++struct ShaderOptions
++{
++  bool native_resolution;  // above it, textures copied from the screen need other sampling code
++  u32 samples;
++  bool ssaa;
++  bool pixel_lighting;
++  bool anisotropic;
++
++  bool operator==(const ShaderOptions&) const = default;
++};
++
++ShaderOptions CurrentShaderOptions()
++{
++  const u32 samples = std::max(Config::Get(Config::GFX_MSAA), 1u);
++  return {Config::Get(Config::GFX_EFB_SCALE) == 1, samples,
++          samples > 1 && Config::Get(Config::GFX_SSAA),
++          Config::Get(Config::GFX_ENABLE_PIXEL_LIGHTING),
++          Config::Get(Config::GFX_ENHANCE_MAX_ANISOTROPY) > AnisotropicFilteringMode::Force1x};
++}
++
++// What the ubershaders of this run were compiled for; empty when it started without them.
++std::optional<ShaderOptions> s_uber_options;
++bool s_uber_options_known = false;
++
++// Before the first change of this run.
++void RememberShaderOptions()
++{
++  if (s_uber_options_known)
++    return;
++  s_uber_options_known = true;
++  if (Config::Get(Config::GFX_SHADER_COMPILATION_MODE) ==
++      ShaderCompilationMode::AsynchronousUberShaders)
++  {
++    s_uber_options = CurrentShaderOptions();
++  }
++}
++
 +void UpdateShaderMode()
 +{
 +  const ShaderCompilationMode mode = Config::Get(Config::GFX_SHADER_COMPILATION_MODE);
@@ -392,12 +430,10 @@ index 0000000..0094d7d
 +  {
 +    return;
 +  }
-+  const bool shipped =
-+      Config::Get(Config::GFX_MSAA) <= 1 && !Config::Get(Config::GFX_ENABLE_PIXEL_LIGHTING) &&
-+      Config::Get(Config::GFX_ENHANCE_MAX_ANISOTROPY) <= AnisotropicFilteringMode::Force1x;
 +  Config::SetBaseOrCurrent(Config::GFX_SHADER_COMPILATION_MODE,
-+                           shipped ? ShaderCompilationMode::AsynchronousUberShaders :
-+                                     ShaderCompilationMode::AsynchronousSkipRendering);
++                           s_uber_options == CurrentShaderOptions() ?
++                               ShaderCompilationMode::AsynchronousUberShaders :
++                               ShaderCompilationMode::AsynchronousSkipRendering);
 +}
 +
 +int BackendIndex()
@@ -472,13 +508,16 @@ index 0000000..0094d7d
 +
 +void Change(int row, int direction)
 +{
++  RememberShaderOptions();
 +  switch (row)
 +  {
 +  case Resolution:
 +  {
 +    const int now = std::clamp(Config::Get(Config::GFX_EFB_SCALE), 1, MAX_SCALE);
 +    const int scale = Step(now - 1, direction, MAX_SCALE) + 1;
++    Config::ConfigChangeCallbackGuard guard;
 +    Config::SetBaseOrCurrent(Config::GFX_EFB_SCALE, scale);
++    UpdateShaderMode();
 +    WriteVideo(L"resolution", std::to_string(640 * scale) + "x" + std::to_string(528 * scale));
 +    break;
 +  }
