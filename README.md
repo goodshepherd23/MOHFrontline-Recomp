@@ -205,6 +205,12 @@ Shaders are compiled in the background (Dolphin's ubershaders draw in the meanti
 for the first time doesn't freeze the game, and shaders the game has used before are built while it loads. When the game runs below full speed, the sound keeps its pitch instead of
 dropping. The game's frame rate is the GameCube game's own (it can't be raised).
 
+At some view angles the game itself drops from 60 to 30 fps: its emulated CPU can't finish a frame in one
+screen refresh, as on a real GameCube (issue #12). The kit runs the emulated CPU at 2x clock and skips the
+game's wait-for-frame spin, which keeps those views near 60 fps (53–59 fps measured on an i5-12600KF, against
+36–45 at stock). The 2x clock costs about a third of a CPU core more. On a slower CPU, if the game runs below full
+speed, set `Overclock = 1.0` under `[Core]` in `user\GameSettings\GMFE69.ini`.
+
 The game's movies use the VP6 codec, which Dolphin draws with vertical stripes unless "Manual Texture
 Sampling" is on. The kit turns it on for this game (`user\GameSettings\GMFE69.ini`). Stock Dolphin has no
 anisotropic filtering in that mode; this runtime adds it for 3D scenes and leaves movies and menus exact.

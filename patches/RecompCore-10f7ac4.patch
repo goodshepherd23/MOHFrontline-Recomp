@@ -45,6 +45,52 @@ index e58579e..5d13300 100644
  
    if (!system.GetDSP().GetDSPEmulator()->Initialize(system.IsWii(),
                                                      Config::Get(Config::MAIN_DSP_THREAD)))
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
+index e3581cc..e22a027 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
+@@ -203,12 +203,16 @@ void StaticRecompCore::Shutdown()
+   g_static_recomp_core = nullptr;
+   std::fprintf(stderr,
+                "[staticrecomp] shutdown: native=%llu fallback=%llu native_exc=%llu hook_fb=%llu "
+-               "smc_failed=%u verifications=%llu reverify_events=%llu bursts=%llu cycles=%llu\n",
++               "smc_failed=%u verifications=%llu reverify_events=%llu bursts=%llu cycles=%llu "
++               "tb_holds=%llu tb_hold_max=%llu tb_stepbacks=%llu\n",
+                (unsigned long long)m_native_dispatches, (unsigned long long)m_fallback_steps,
+                (unsigned long long)m_native_exceptions,
+                (unsigned long long)m_hook_fallback_instructions, m_failed_chunks,
+                (unsigned long long)m_verifications, (unsigned long long)m_reverify_events,
+-               (unsigned long long)m_bursts, (unsigned long long)m_charged_cycles);
++               (unsigned long long)m_bursts, (unsigned long long)m_charged_cycles,
++               (unsigned long long)m_timebase_backsteps,
++               (unsigned long long)m_timebase_backstep_max,
++               (unsigned long long)m_timebase_stepbacks);
+   std::vector<std::pair<u32, u64>> dispatch_samples(m_dispatch_samples.begin(),
+                                                     m_dispatch_samples.end());
+   std::sort(dispatch_samples.begin(), dispatch_samples.end(),
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+index d084fea..96c72f3 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+@@ -173,8 +173,17 @@ private:
+   u64 m_fallback_steps = 0;
+   u64 m_native_exceptions = 0;
+   u64 m_hook_fallback_instructions = 0;
+-  u64 m_timebase_cycle_remainder = 0;
++  // Cycles toward the next timebase tick, 16.16 fixed point. Negative while the guest clock is
++  // held (see SyncIn): it then stays still until CoreTiming catches up.
++  s64 m_timebase_cycle_remainder = 0;
++  // Emulated cycles per downcount unit, 16.16 fixed point, rounded down: 1 << 16 at stock
++  // clock, less when the CPU clock override is on (each emulated cycle costs more units).
++  // Rounding down keeps the inline timebase from running ahead of CoreTiming.
++  u64 m_timebase_units_to_fx = u64{1} << 16;
+   std::unordered_map<u32, u64> m_dispatch_samples;
++  u64 m_timebase_backsteps = 0;     // SyncIn held the guest clock (diagnostic)
++  u64 m_timebase_backstep_max = 0;  // largest hold, in timebase ticks
++  u64 m_timebase_stepbacks = 0;     // guest clock moved back less than 1 s (not a state load)
+   u64 m_bursts = 0;          // SyncIn..SyncOut native runs (diagnostic)
+   u64 m_charged_cycles = 0;  // cycles flushed from module charges (diagnostic)
+ 
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
 index 7b3d845..1c84d94 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
@@ -89,6 +135,94 @@ index 7b3d845..1c84d94 100644
    ea = core->TranslateRelAddress(ea);
    if (ea == 0)
      std::fprintf(stderr, "[zero-access] write size=%u guest_pc=%08x ppc_pc=%08x lr=%08x\n", size,
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+index d91ec2d..18333ac 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+@@ -177,9 +177,7 @@ void StaticRecompCore::Run()
+           const u64 effective_charge = static_cast<u64>(charge > 0 ? charge : 1);
+           ppc.downcount -= static_cast<int>(effective_charge);
+           m_charged_cycles += effective_charge;
+-          const u64 total_cycles = m_timebase_cycle_remainder + effective_charge;
+-          m_guest.timebase += total_cycles / SystemTimers::TIMER_RATIO;
+-          m_timebase_cycle_remainder = total_cycles % SystemTimers::TIMER_RATIO;
++          AdvanceGuestTimebase(effective_charge);
+ 
+           // Idle loop skipping for configured target loops (e.g. Wii Menu OSIdleThread)
+           if (m_guest.pc == m_idle_pc && m_idle_pc != 0)
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
+index e8d0287..7be48cd 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
+@@ -1,6 +1,7 @@
+ // RecompCore: StaticRecomp CPU core - State synchronization.
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <cstring>
+ #include "Core/CoreTiming.h"
+ #include "Core/HW/SystemTimers.h"
+@@ -39,9 +40,19 @@ void StaticRecompCore::SetPPCStateFromGuestState(const CPUState& s, PowerPC::Pow
+ 
+ void StaticRecompCore::AdvanceGuestTimebase(u64 cpu_cycles)
+ {
+-  const u64 total_cycles = m_timebase_cycle_remainder + cpu_cycles;
+-  m_guest.timebase += total_cycles / SystemTimers::TIMER_RATIO;
+-  m_timebase_cycle_remainder = total_cycles % SystemTimers::TIMER_RATIO;
++  // cpu_cycles is a downcount charge; with the CPU clock override on, that is more than the
++  // emulated cycles that pass. Convert before advancing, or the guest timebase runs ahead of
++  // CoreTiming inside a burst and jumps back at the next SyncIn.
++  constexpr s64 tb_fx = s64{SystemTimers::TIMER_RATIO} << 16;
++  const s64 total =
++      m_timebase_cycle_remainder + static_cast<s64>(cpu_cycles * m_timebase_units_to_fx);
++  if (total < tb_fx)
++  {
++    m_timebase_cycle_remainder = total;  // also while paying off a hold
++    return;
++  }
++  m_guest.timebase += static_cast<u64>(total / tb_fx);
++  m_timebase_cycle_remainder = total % tb_fx;
+ }
+ 
+ void StaticRecompCore::SyncIn()
+@@ -74,10 +85,34 @@ void StaticRecompCore::SyncIn()
+     m_guest.gqr[i] = ppc.spr[SPR_GQR0 + i];
+   // Dolphin materializes TB lazily on read (spr[TL/TU] is a stale cache);
+   // GetFakeTimeBase() is the live value, matching the interpreter's mftb.
+-  m_guest.timebase = m_system.GetSystemTimers().GetFakeTimeBase();
++  const u64 live_timebase = m_system.GetSystemTimers().GetFakeTimeBase();
+   const auto& core_timing = m_system.GetCoreTiming();
+-  m_timebase_cycle_remainder =
+-      (core_timing.GetTicks() - core_timing.GetFakeTBStartTicks()) % SystemTimers::TIMER_RATIO;
++  const s64 live_remainder =
++      static_cast<s64>((core_timing.GetTicks() - core_timing.GetFakeTBStartTicks()) %
++                       SystemTimers::TIMER_RATIO)
++      << 16;
++  if (live_timebase < m_guest.timebase && m_guest.timebase - live_timebase <= 64)
++  {
++    // With the CPU clock override on, CoreTiming truncates downcount to whole cycles, so it can
++    // trail the exact charges above by a few ticks. Stepping the guest clock back would break
++    // games that subtract OSGetTime values, so hold it: the remainder carries the gap as a debt
++    // and the clock moves again once CoreTiming's own position passes it.
++    const u64 gap = m_guest.timebase - live_timebase;
++    ++m_timebase_backsteps;
++    m_timebase_backstep_max = std::max(m_timebase_backstep_max, gap);
++    m_timebase_cycle_remainder =
++        live_remainder - static_cast<s64>(gap) * (s64{SystemTimers::TIMER_RATIO} << 16);
++  }
++  else
++  {
++    if (live_timebase < m_guest.timebase && m_guest.timebase - live_timebase < 40500000u)
++      ++m_timebase_stepbacks;
++    m_guest.timebase = live_timebase;  // also a state load, which may move it back legitimately
++    m_timebase_cycle_remainder = live_remainder;
++  }
++  const float oc = core_timing.GetOverclock();
++  m_timebase_units_to_fx =
++      oc > 1.0f ? static_cast<u64>(65536.0 / static_cast<double>(oc)) : (u64{1} << 16);
+   m_guest.reserve_addr = ppc.reserve_address;
+   m_guest.reserve_valid = ppc.reserve;
+   m_guest.exception = 0;
 diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
 index 3402fda..833817e 100644
 --- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp

@@ -679,5 +679,15 @@ int WINAPI wWinMain(HINSTANCE a, HINSTANCE b, PWSTR args, int show) {
         WritePrivateProfileStringW(L"Core", L"AudioPreservePitch", L"True", dolphin_ini);
         WritePrivateProfileStringW(L"Launcher", L"Pitch024", L"1", launcher_ini);
     }
+    /* Issue #12, also once: at some view angles the game misses a frame at stock CPU speed and drops
+     * from 60 to 30 fps (as on a real GameCube). Run the emulated CPU at 2x and skip the spin in
+     * CScreen::Wait (0x8001B92C) so the extra clock is not spent waiting. New installs get the same
+     * keys from kit\user\GameSettings\GMFE69.ini; this reaches installs that already have that file. */
+    if (!ini_bool(launcher_ini, L"Launcher", L"Overclock2x", 0)) {
+        WritePrivateProfileStringW(L"Core", L"OverclockEnable", L"True", game_ini);
+        WritePrivateProfileStringW(L"Core", L"Overclock", L"2.0", game_ini);
+        WritePrivateProfileStringW(L"Core", L"StaticRecompIdlePC", L"2147596588", game_ini);
+        WritePrivateProfileStringW(L"Launcher", L"Overclock2x", L"1", launcher_ini);
+    }
     return play(args);
 }
