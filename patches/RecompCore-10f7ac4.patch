@@ -44,10 +44,10 @@ index 472a84b..3b26257 100644
            if (m_running_state-- != STATE_DONE)
 diff --git a/Source/Core/Common/BurstOpt.h b/Source/Core/Common/BurstOpt.h
 new file mode 100644
-index 0000000..dc96cd7
+index 0000000..fa883c6
 --- /dev/null
 +++ b/Source/Core/Common/BurstOpt.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,24 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -62,6 +62,13 @@ index 0000000..dc96cd7
 +// them. On by default; MG_BURST_OPT=0 turns it off for A/B timing.
 +inline const bool g_burst_opt = [] {
 +  const char* v = std::getenv("MG_BURST_OPT");
++  return !(v && v[0] == '0');
++}();
++
++// StaticRecomp gather-pipe stores take a short path with no stack frame (StaticRecompCore
++// HookExternalWrite). On by default; MG_GP_FAST=0 turns it off for A/B timing.
++inline const bool g_gp_fast = [] {
++  const char* v = std::getenv("MG_GP_FAST");
 +  return !(v && v[0] == '0');
 +}();
 +}  // namespace Common
@@ -591,11 +598,42 @@ index 29d636e..a282d44 100644
    s64 m_throttle_reference_cycle = 0;
    TimePoint m_throttle_reference_time = Clock::now();
    u32 m_throttle_adj_clock_per_sec = 0;
+diff --git a/Source/Core/Core/HW/GPFifo.h b/Source/Core/Core/HW/GPFifo.h
+index 006c8ed..942743c 100644
+--- a/Source/Core/Core/HW/GPFifo.h
++++ b/Source/Core/Core/HW/GPFifo.h
+@@ -35,6 +35,8 @@ public:
+   void UpdateGatherPipe();
+   void CheckGatherPipe();
+   void FastCheckGatherPipe();
++  // Start of the pipe buffer; ppc_state.gather_pipe_ptr points into it.
++  const u8* GetGatherPipeBase() const { return m_gather_pipe; }
+ 
+   bool IsBNE() const;
+ 
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
-index e3581cc..e22a027 100644
+index e3581cc..cf690ec 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
 +++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
-@@ -203,12 +203,16 @@ void StaticRecompCore::Shutdown()
+@@ -17,6 +17,8 @@
+ #include "Core/Config/StaticRecompSettings.h"
+ #include "Core/Config/ConfigManager.h"
+ #include "Core/PowerPC/StaticRecomp/StaticRecompLockstep.h"
++#include "Core/HW/GPFifo.h"
++#include "Core/PowerPC/PowerPC.h"
+ #include "Core/System.h"
+ 
+ #ifdef _M_X86_64
+@@ -177,6 +179,8 @@ void StaticRecompCore::Init()
+   m_guest.instruction_fallback = HookInstructionFallback;
+   m_guest.host_call = m_module_source.host_call ? HookHostCall : nullptr;
+   m_guest.external_user_data = this;
++  m_gather_pipe_ptr = &m_system.GetPPCState().gather_pipe_ptr;
++  m_gather_pipe_base = m_system.GetGPFifo().GetGatherPipeBase();
+ 
+   std::fprintf(stderr, "[staticrecomp] core init\n");
+ 
+@@ -203,12 +207,16 @@ void StaticRecompCore::Shutdown()
    g_static_recomp_core = nullptr;
    std::fprintf(stderr,
                 "[staticrecomp] shutdown: native=%llu fallback=%llu native_exc=%llu hook_fb=%llu "
@@ -615,10 +653,32 @@ index e3581cc..e22a027 100644
                                                      m_dispatch_samples.end());
    std::sort(dispatch_samples.begin(), dispatch_samples.end(),
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
-index d084fea..96c72f3 100644
+index d084fea..57cb244 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
 +++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
-@@ -173,8 +173,17 @@ private:
+@@ -143,6 +143,9 @@ private:
+   // is the StaticRecompCore*.
+   static u64 HookExternalRead(CPUState* cpu, u32 ea, u8 size);
+   static void HookExternalWrite(CPUState* cpu, u32 ea, u64 value, u8 size);
++  static void HookExternalWriteSlow(StaticRecompCore* core, CPUState* cpu, u32 ea, u64 value,
++                                    u8 size);
++  void BurstGatherPipe();
+   static u32 HookExternalRead32(CPUState* cpu, u32 ea, u8 rid);
+   static void HookExternalWrite32(CPUState* cpu, u32 ea, u32 value, u8 rid);
+   static void* HookExternalPointer(CPUState* cpu, u32 ea, u32 size);
+@@ -158,6 +161,11 @@ private:
+ 
+   std::unique_ptr<StaticRecompLockstep::StaticRecompLockstepVerifier> m_lockstep_verifier;
+ 
++  // ppc_state.gather_pipe_ptr and the pipe buffer, cached at Init so a gather-pipe store needs
++  // no System lookups. Both live in Core::System and keep their addresses.
++  u8** m_gather_pipe_ptr = nullptr;
++  const u8* m_gather_pipe_base = nullptr;
++
+   EmptyBlockCache m_block_cache{*this};
+ 
+   CPUState m_guest{};
+@@ -173,8 +181,17 @@ private:
    u64 m_fallback_steps = 0;
    u64 m_native_exceptions = 0;
    u64 m_hook_fallback_instructions = 0;
@@ -638,13 +698,73 @@ index d084fea..96c72f3 100644
    u64 m_charged_cycles = 0;  // cycles flushed from module charges (diagnostic)
  
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
-index 7b3d845..1c84d94 100644
+index 7b3d845..c105f7c 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
 +++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Hooks.cpp
-@@ -65,6 +65,39 @@ u64 StaticRecompCore::HookExternalRead(CPUState* cpu, u32 ea, u8 size)
+@@ -10,9 +10,12 @@
+ #include "Core/PowerPC/StaticRecomp/StaticRecompLockstep.h"
+ #include "Core/HW/GPFifo.h"
+ #include "Core/HW/SystemTimers.h"
++#include "Common/BurstOpt.h"
+ #include "Common/Logging/Log.h"
++#include "Common/Swap.h"
+ 
+ #include <cstdio>
++#include <cstring>
+ 
+ namespace
+ {
+@@ -65,6 +68,86 @@ u64 StaticRecompCore::HookExternalRead(CPUState* cpu, u32 ea, u8 size)
  void StaticRecompCore::HookExternalWrite(CPUState* cpu, u32 ea, u64 value, u8 size)
  {
    auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
++
++  // Gather-pipe stores (several per vertex, millions a second) stay a handful of instructions:
++  // no stack frame, and the pipe pointer through its cached address instead of System lookups.
++  // Everything else, and 8-byte stores, go to HookExternalWriteSlow. Same bytes, same bursts.
++  if (Common::g_gp_fast && (ea & 0xFFFFF000) == 0xCC008000u &&
++      core->m_active_rel_sections.empty() && !core->m_lockstep_verifier->m_ls_journaling)
++  {
++    u8* ptr = *core->m_gather_pipe_ptr;
++    if (size == 4)
++    {
++      const u32 v = Common::swap32(static_cast<u32>(value));
++      std::memcpy(ptr, &v, sizeof(v));
++      ptr += sizeof(v);
++    }
++    else if (size == 1)
++    {
++      *ptr = static_cast<u8>(value);
++      ptr += 1;
++    }
++    else if (size == 2)
++    {
++      const u16 v = Common::swap16(static_cast<u16>(value));
++      std::memcpy(ptr, &v, sizeof(v));
++      ptr += sizeof(v);
++    }
++    else
++    {
++      HookExternalWriteSlow(core, cpu, ea, value, size);
++      return;
++    }
++    *core->m_gather_pipe_ptr = ptr;
++    if (ptr - core->m_gather_pipe_base >= static_cast<ptrdiff_t>(GPFifo::GATHER_PIPE_SIZE))
++      core->BurstGatherPipe();
++    return;
++  }
++  HookExternalWriteSlow(core, cpu, ea, value, size);
++}
++
++__declspec(noinline) void StaticRecompCore::BurstGatherPipe()
++{
++  m_system.GetGPFifo().UpdateGatherPipe();
++}
++
++__declspec(noinline) void StaticRecompCore::HookExternalWriteSlow(StaticRecompCore* core,
++                                                                  CPUState* cpu, u32 ea,
++                                                                  u64 value, u8 size)
++{
 +
 +  // Local change: hot gather-pipe stores (several per vertex) skip the REL lookup and use
 +  // GPFifo's unchecked writes plus the plain 32-byte burst check. The checked Write*()
