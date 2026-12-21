@@ -19,6 +19,52 @@ index 345b960..5a36cf7 100644
  void ppc_system_call_exception(CPUState* cpu, u32 cia) {
      ppc_take_exception(cpu, PPC_EXC_SYSTEM_CALL, PPC_VECTOR_SYSTEM_CALL, cia + 4u, 0);
  }
+diff --git a/Source/Core/Common/BlockingLoop.h b/Source/Core/Common/BlockingLoop.h
+index 472a84b..3b26257 100644
+--- a/Source/Core/Common/BlockingLoop.h
++++ b/Source/Core/Common/BlockingLoop.h
+@@ -8,6 +8,7 @@
+ #include <thread>
+ 
+ #include "Common/Event.h"
++#include "Common/BurstOpt.h"
+ #include "Common/Flag.h"
+ 
+ namespace Common
+@@ -162,7 +163,9 @@ public:
+       case STATE_DONE:
+         // We're done now. So time to check if we want to sleep or if we want to stay in a busy
+         // loop.
+-        if (m_may_sleep.TestAndClear())
++        // Checking first keeps the busy loop from taking the line with a locked compare-exchange
++        // on every pass while the CPU thread reads m_running_state next to it.
++        if ((!Common::g_burst_opt || m_may_sleep.IsSet()) && m_may_sleep.TestAndClear())
+         {
+           // Try to set the sleeping state.
+           if (m_running_state-- != STATE_DONE)
+diff --git a/Source/Core/Common/BurstOpt.h b/Source/Core/Common/BurstOpt.h
+new file mode 100644
+index 0000000..dc96cd7
+--- /dev/null
++++ b/Source/Core/Common/BurstOpt.h
+@@ -0,0 +1,17 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <cstdlib>
++
++namespace Common
++{
++// Cheaper gather-pipe bursts (CommandProcessor, BlockingLoop): each burst touches the cache lines
++// the GPU thread writes once instead of several times, and the idle GPU thread stops dirtying
++// them. On by default; MG_BURST_OPT=0 turns it off for A/B timing.
++inline const bool g_burst_opt = [] {
++  const char* v = std::getenv("MG_BURST_OPT");
++  return !(v && v[0] == '0');
++}();
++}  // namespace Common
 diff --git a/Source/Core/Core/Config/StaticRecompSettings.cpp b/Source/Core/Core/Config/StaticRecompSettings.cpp
 index 653deac..42cb315 100644
 --- a/Source/Core/Core/Config/StaticRecompSettings.cpp
@@ -1046,10 +1092,37 @@ index 3402fda..833817e 100644
      else if (command >= ID_LOAD_STATE_FIRST && command <= ID_LOAD_STATE_LAST)
      {
 diff --git a/Source/Core/VideoCommon/CommandProcessor.cpp b/Source/Core/VideoCommon/CommandProcessor.cpp
-index 1dbf466..393a109 100644
+index 1dbf466..7f3a165 100644
 --- a/Source/Core/VideoCommon/CommandProcessor.cpp
 +++ b/Source/Core/VideoCommon/CommandProcessor.cpp
-@@ -368,7 +368,10 @@ void CommandProcessorManager::GatherPipeBursted()
+@@ -7,6 +7,7 @@
+ #include <fmt/format.h>
+ 
+ #include "Common/Assert.h"
++#include "Common/BurstOpt.h"
+ #include "Common/ChunkFile.h"
+ #include "Common/CommonTypes.h"
+ #include "Common/Flag.h"
+@@ -338,13 +339,17 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
+ 
+ void CommandProcessorManager::GatherPipeBursted()
+ {
+-  SetCPStatusFromCPU();
++  const bool opt = Common::g_burst_opt;
++  if (!opt)
++    SetCPStatusFromCPU();
+ 
+   auto& processor_interface = m_system.GetProcessorInterface();
+ 
+   // if we aren't linked, we don't care about gather pipe data
+   if (!m_cp_ctrl_reg.GPLinkEnable)
+   {
++    if (opt)
++      SetCPStatusFromCPU();
+     if (IsOnThread(m_system) && !m_system.GetFifo().UseDeterministicGPUThread())
+     {
+       // In multibuffer mode is not allowed write in the same FIFO attached to the GPU.
+@@ -368,7 +373,10 @@ void CommandProcessorManager::GatherPipeBursted()
    }
    else
    {
@@ -1061,7 +1134,91 @@ index 1dbf466..393a109 100644
    }
  
    if (m_cp_ctrl_reg.GPReadEnable && m_cp_ctrl_reg.GPLinkEnable)
-@@ -513,13 +516,16 @@ void CommandProcessorManager::SetCPStatusFromGPU()
+@@ -379,19 +387,39 @@ void CommandProcessorManager::GatherPipeBursted()
+     processor_interface.m_fifo_cpu_end = m_fifo.CPEnd.load(std::memory_order_relaxed);
+   }
+ 
+-  // If the game is running close to overflowing, make the exception checking more frequent.
+-  if (m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != 0)
+-    m_system.GetCoreTiming().ForceExceptionCheck(0);
++  if (opt)
++  {
++    // One locked add is the only access to the distance line: the status check uses the value
++    // from before the add, which is what the separate load used to read.
++    const u32 old =
++        m_fifo.CPReadWriteDistance.fetch_add(GPFifo::GATHER_PIPE_SIZE, std::memory_order_seq_cst);
++    // If the game is running close to overflowing, make the exception checking more frequent.
++    if (SetCPStatusFromCPU(old))
++      m_system.GetCoreTiming().ForceExceptionCheck(0);
+ 
+-  m_fifo.CPReadWriteDistance.fetch_add(GPFifo::GATHER_PIPE_SIZE, std::memory_order_seq_cst);
++    m_system.GetFifo().RunGpu();
+ 
+-  m_system.GetFifo().RunGpu();
++    ASSERT_MSG(COMMANDPROCESSOR,
++               old + GPFifo::GATHER_PIPE_SIZE <= m_fifo.CPEnd.load(std::memory_order_relaxed) -
++                                                     m_fifo.CPBase.load(std::memory_order_relaxed),
++               "FIFO is overflowed by GatherPipe !\nCPU thread is too fast!");
++  }
++  else
++  {
++    // If the game is running close to overflowing, make the exception checking more frequent.
++    if (m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != 0)
++      m_system.GetCoreTiming().ForceExceptionCheck(0);
+ 
+-  ASSERT_MSG(COMMANDPROCESSOR,
+-             m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) <=
+-                 m_fifo.CPEnd.load(std::memory_order_relaxed) -
+-                     m_fifo.CPBase.load(std::memory_order_relaxed),
+-             "FIFO is overflowed by GatherPipe !\nCPU thread is too fast!");
++    m_fifo.CPReadWriteDistance.fetch_add(GPFifo::GATHER_PIPE_SIZE, std::memory_order_seq_cst);
++
++    m_system.GetFifo().RunGpu();
++
++    ASSERT_MSG(COMMANDPROCESSOR,
++               m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) <=
++                   m_fifo.CPEnd.load(std::memory_order_relaxed) -
++                       m_fifo.CPBase.load(std::memory_order_relaxed),
++               "FIFO is overflowed by GatherPipe !\nCPU thread is too fast!");
++  }
+ 
+   // check if we are in sync
+   ASSERT_MSG(COMMANDPROCESSOR,
+@@ -476,12 +504,27 @@ void CommandProcessorManager::SetCPStatusFromGPU()
+   }
+ 
+   // overflow & underflow check
+-  m_fifo.bFF_HiWatermark.store(
+-      (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) > m_fifo.CPHiWatermark),
+-      std::memory_order_relaxed);
+-  m_fifo.bFF_LoWatermark.store(
+-      (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) < m_fifo.CPLoWatermark),
+-      std::memory_order_relaxed);
++  if (Common::g_burst_opt)
++  {
++    // This runs on every GPU loop pass, idle ones included: only store a flag when it changes,
++    // so the CPU thread's reads of the line hit.
++    const u32 distance = m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed);
++    const u32 hi = distance > m_fifo.CPHiWatermark;
++    const u32 lo = distance < m_fifo.CPLoWatermark;
++    if (m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != hi)
++      m_fifo.bFF_HiWatermark.store(hi, std::memory_order_relaxed);
++    if (m_fifo.bFF_LoWatermark.load(std::memory_order_relaxed) != lo)
++      m_fifo.bFF_LoWatermark.store(lo, std::memory_order_relaxed);
++  }
++  else
++  {
++    m_fifo.bFF_HiWatermark.store(
++        (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) > m_fifo.CPHiWatermark),
++        std::memory_order_relaxed);
++    m_fifo.bFF_LoWatermark.store(
++        (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) < m_fifo.CPLoWatermark),
++        std::memory_order_relaxed);
++  }
+ 
+   bool bpInt = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed) &&
+                m_fifo.bFF_BPInt.load(std::memory_order_relaxed);
+@@ -513,20 +556,39 @@ void CommandProcessorManager::SetCPStatusFromGPU()
  
  void CommandProcessorManager::SetCPStatusFromCPU()
  {
@@ -1072,21 +1229,58 @@ index 1dbf466..393a109 100644
 -  m_fifo.bFF_LoWatermark.store(
 -      (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) < m_fifo.CPLoWatermark),
 -      std::memory_order_relaxed);
++  SetCPStatusFromCPU(m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed));
++}
+ 
+-  bool bpInt = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed) &&
+-               m_fifo.bFF_BPInt.load(std::memory_order_relaxed);
+-  bool ovfInt = m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) &&
+-                m_fifo.bFF_HiWatermarkInt.load(std::memory_order_relaxed);
+-  bool undfInt = m_fifo.bFF_LoWatermark.load(std::memory_order_relaxed) &&
+-                 m_fifo.bFF_LoWatermarkInt.load(std::memory_order_relaxed);
++bool CommandProcessorManager::SetCPStatusFromCPU(const u32 distance)
++{
 +  // overflow & underflow check. This runs on every gather pipe burst: only store a watermark
 +  // flag when it changes, so the cache line is not dirtied (and pulled away from the GPU
 +  // thread) each time.
-+  const u32 distance = m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed);
 +  const u32 hi = distance > m_fifo.CPHiWatermark;
 +  const u32 lo = distance < m_fifo.CPLoWatermark;
 +  if (m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != hi)
 +    m_fifo.bFF_HiWatermark.store(hi, std::memory_order_relaxed);
 +  if (m_fifo.bFF_LoWatermark.load(std::memory_order_relaxed) != lo)
 +    m_fifo.bFF_LoWatermark.store(lo, std::memory_order_relaxed);
++
++  bool bpInt, ovfInt, undfInt;
++  if (Common::g_burst_opt)
++  {
++    // The *Int flags mirror m_cp_ctrl_reg (SetCpControlRegister, Init and DoState keep them
++    // equal) but share a cache line with CPReadPointer, which the GPU thread writes constantly.
++    bpInt = m_cp_ctrl_reg.BPInt && m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed);
++    ovfInt = hi && m_cp_ctrl_reg.FifoOverflowIntEnable;
++    undfInt = lo && m_cp_ctrl_reg.FifoUnderflowIntEnable;
++  }
++  else
++  {
++    bpInt = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed) &&
++            m_fifo.bFF_BPInt.load(std::memory_order_relaxed);
++    ovfInt = m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) &&
++             m_fifo.bFF_HiWatermarkInt.load(std::memory_order_relaxed);
++    undfInt = m_fifo.bFF_LoWatermark.load(std::memory_order_relaxed) &&
++              m_fifo.bFF_LoWatermarkInt.load(std::memory_order_relaxed);
++  }
  
-   bool bpInt = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed) &&
-                m_fifo.bFF_BPInt.load(std::memory_order_relaxed);
+   bool interrupt = (bpInt || ovfInt || undfInt) && m_cp_ctrl_reg.GPReadEnable;
+ 
+@@ -547,6 +609,7 @@ void CommandProcessorManager::SetCPStatusFromCPU()
+       UpdateInterrupts(userdata);
+     }
+   }
++  return hi != 0;
+ }
+ 
+ void CommandProcessorManager::SetCpStatusRegister()
 diff --git a/Source/Core/VideoCommon/CommandProcessor.h b/Source/Core/VideoCommon/CommandProcessor.h
-index 976592c..9391abf 100644
+index 976592c..bad33df 100644
 --- a/Source/Core/VideoCommon/CommandProcessor.h
 +++ b/Source/Core/VideoCommon/CommandProcessor.h
 @@ -31,9 +31,13 @@ struct SCPFifoStruct
@@ -1115,6 +1309,15 @@ index 976592c..9391abf 100644
    std::atomic<u32> bFF_HiWatermark = 0;
  
    void Init();
+@@ -171,6 +175,8 @@ public:
+ 
+   void SetCPStatusFromGPU();
+   void SetCPStatusFromCPU();
++  // Same, with the distance already known; returns whether the FIFO is above the high watermark.
++  bool SetCPStatusFromCPU(u32 distance);
+   void GatherPipeBursted();
+   void UpdateInterrupts(u64 userdata);
+   void UpdateInterruptsFromVideoBackend(u64 userdata);
 diff --git a/Source/Core/VideoCommon/PixelShaderGen.cpp b/Source/Core/VideoCommon/PixelShaderGen.cpp
 index 5ce120e..bf7685e 100644
 --- a/Source/Core/VideoCommon/PixelShaderGen.cpp
