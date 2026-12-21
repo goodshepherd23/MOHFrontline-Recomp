@@ -11,10 +11,18 @@ index c0548a0..c710db7 100644
          vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
      target_include_directories(moderngekko-run PRIVATE
 diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
-index f9b5405..6028446 100644
+index f9b5405..767fbcc 100644
 --- a/src/runtime/dolphin_runtime.cpp
 +++ b/src/runtime/dolphin_runtime.cpp
-@@ -65,7 +65,11 @@ std::string FormatWindowTitle(const std::string &title, double fps) {
+@@ -9,6 +9,7 @@
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Core.h"
++#include "Core/CoreTiming.h"
+ #include "Core/HW/GBACore.h"
+ #include "Core/HW/Memmap.h"
+ #include "Core/Host.h"
+@@ -65,7 +66,15 @@ std::string FormatWindowTitle(const std::string &title, double fps) {
    if (!std::isfinite(fps) || fps < 0.0)
      fps = 0.0;
    const auto now = std::chrono::steady_clock::now();
@@ -24,10 +32,25 @@ index f9b5405..6028446 100644
 +  const auto &perf = Core::System::GetInstance().GetPerfMetrics();
 +  std::string formatted_title = fmt::format("{} | {:.1f} FPS | {:.1f} VPS | {:.0f}%", title, fps,
 +                                            perf.GetVPS(), perf.GetSpeed() * 100.0);
++  // The CPU clock, when it isn't stock (it moves with OverclockAdaptive).
++  const float cpu_clock = Core::System::GetInstance().GetCoreTiming().GetAdaptiveOverclock();
++  if (cpu_clock > 1.001f)
++    formatted_title += fmt::format(" | CPU {:.2f}x", cpu_clock);
    const NetPlay::InputWaitTelemetry telemetry =
        NetPlay::NetPlayClient::GetInputWaitTelemetry();
    if (!telemetry.active) {
-@@ -666,8 +670,14 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+@@ -416,6 +425,10 @@ void WriteAutomationStatus(const std::filesystem::path& root, ImplT& impl)
+     status.fps = perf.GetFPS();
+     status.vps = perf.GetVPS();
+     status.speed = perf.GetSpeed();
++    const auto& core_timing = Core::System::GetInstance().GetCoreTiming();
++    status.cpu_clock = core_timing.GetAdaptiveOverclock();
++    status.clock_speed = core_timing.GetAdaptiveOverclockSpeed();
++    status.clock_headroom = core_timing.GetAdaptiveOverclockHeadroom();
+   }
+   status.frame_count =
+       impl.automation_state.frame_count.load(std::memory_order_relaxed);
+@@ -666,8 +679,14 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
      Config::SetBase(Config::GFX_EFB_SCALE,
                      *impl->config.graphics.internal_resolution_scale);
    Config::SetBase(Config::GFX_SHADER_CACHE, true);
@@ -44,7 +67,7 @@ index f9b5405..6028446 100644
    Config::SetBase(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, true);
    const std::vector<std::string> audio_backends =
        AudioCommon::GetSoundBackends();
-@@ -700,11 +710,18 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+@@ -700,11 +719,18 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
      recomp_source = StaticRecompModuleSource::Attached(
          reinterpret_cast<const StaticRecompModuleDesc *>(
              impl->config.module.descriptor));
@@ -186,6 +209,35 @@ index 4b2345f..679baf5 100644
    if (m_impl->patches.contains(address) || m_impl->hooks.contains(address))
      return true;
    return std::ranges::any_of(m_impl->pending_returns,
+diff --git a/tools/automation_protocol.cpp b/tools/automation_protocol.cpp
+index 25f4167..e1b08e5 100644
+--- a/tools/automation_protocol.cpp
++++ b/tools/automation_protocol.cpp
+@@ -517,6 +517,9 @@ std::string FormatStatus(const Status& status)
+   output << "fps=" << status.fps << '\n';
+   output << "vps=" << status.vps << '\n';
+   output << "speed=" << status.speed << '\n';
++  output << "cpu_clock=" << status.cpu_clock << '\n';
++  output << "clock_speed=" << status.clock_speed << '\n';
++  output << "clock_headroom=" << status.clock_headroom << '\n';
+   output << "frame_count=" << status.frame_count << '\n';
+   output << "present_count=" << status.present_count << '\n';
+   output << "title=" << status.title << '\n';
+diff --git a/tools/automation_protocol.hpp b/tools/automation_protocol.hpp
+index 2396f01..a6c298e 100644
+--- a/tools/automation_protocol.hpp
++++ b/tools/automation_protocol.hpp
+@@ -52,6 +52,10 @@ struct Status
+   double fps = 0.0;
+   double vps = 0.0;
+   double speed = 0.0;
++  // CPU clock factor and the adaptive clock's last 1 s window (speed, CPU-thread headroom).
++  double cpu_clock = 1.0;
++  double clock_speed = 0.0;
++  double clock_headroom = 0.0;
+   std::uint64_t frame_count = 0;
+   std::uint64_t present_count = 0;
+   std::string title;
 diff --git a/tools/frontend_config.cpp b/tools/frontend_config.cpp
 index 03740d4..af9672e 100644
 --- a/tools/frontend_config.cpp

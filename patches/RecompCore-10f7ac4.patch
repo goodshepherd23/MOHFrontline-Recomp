@@ -19,6 +19,28 @@ index 345b960..5a36cf7 100644
  void ppc_system_call_exception(CPUState* cpu, u32 cia) {
      ppc_take_exception(cpu, PPC_EXC_SYSTEM_CALL, PPC_VECTOR_SYSTEM_CALL, cia + 4u, 0);
  }
+diff --git a/Source/Core/Core/Config/StaticRecompSettings.cpp b/Source/Core/Core/Config/StaticRecompSettings.cpp
+index 653deac..42cb315 100644
+--- a/Source/Core/Core/Config/StaticRecompSettings.cpp
++++ b/Source/Core/Core/Config/StaticRecompSettings.cpp
+@@ -8,4 +8,5 @@ const Info<bool> MAIN_STATICRECOMP_MODULE{{System::Main, "Core", "StaticRecompMo
+ const Info<u32> MAIN_STATICRECOMP_IDLE_PC{{System::Main, "Core", "StaticRecompIdlePC"}, 0};
+ const Info<std::string> MAIN_STATICRECOMP_FALLBACK_RANGES{
+     {System::Main, "Core", "StaticRecompFallbackRanges"}, ""};
++const Info<bool> MAIN_OVERCLOCK_ADAPTIVE{{System::Main, "Core", "OverclockAdaptive"}, false};
+ }  // namespace Config
+diff --git a/Source/Core/Core/Config/StaticRecompSettings.h b/Source/Core/Core/Config/StaticRecompSettings.h
+index fbfccca..8d3911f 100644
+--- a/Source/Core/Core/Config/StaticRecompSettings.h
++++ b/Source/Core/Core/Config/StaticRecompSettings.h
+@@ -8,4 +8,7 @@ namespace Config
+ extern const Info<bool> MAIN_STATICRECOMP_MODULE;
+ extern const Info<u32> MAIN_STATICRECOMP_IDLE_PC;
+ extern const Info<std::string> MAIN_STATICRECOMP_FALLBACK_RANGES;
++// Adaptive CPU clock: run between 1x and the configured Overclock, as fast as the host keeps
++// full emulation speed (see CoreTimingManager::UpdateAdaptiveOverclock).
++extern const Info<bool> MAIN_OVERCLOCK_ADAPTIVE;
+ }  // namespace Config
 diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
 index e58579e..5d13300 100644
 --- a/Source/Core/Core/Core.cpp
@@ -45,6 +67,484 @@ index e58579e..5d13300 100644
  
    if (!system.GetDSP().GetDSPEmulator()->Initialize(system.IsWii(),
                                                      Config::Get(Config::MAIN_DSP_THREAD)))
+diff --git a/Source/Core/Core/CoreTiming.cpp b/Source/Core/Core/CoreTiming.cpp
+index 26e9973..9ad07f3 100644
+--- a/Source/Core/Core/CoreTiming.cpp
++++ b/Source/Core/Core/CoreTiming.cpp
+@@ -4,6 +4,7 @@
+ #include "Core/CoreTiming.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <mutex>
+ #include <string>
+ #include <unordered_map>
+@@ -20,6 +21,7 @@
+ #include "Core/Achievements/AchievementManager.h"
+ #include "Core/CPUThreadConfigCallback.h"
+ #include "Core/Config/MainSettings.h"
++#include "Core/Config/StaticRecompSettings.h"
+ #include "Core/Core.h"
+ #include "Core/HW/SystemTimers.h"
+ #include "Core/PowerPC/PowerPC.h"
+@@ -36,6 +38,248 @@ namespace CoreTiming
+ {
+ static constexpr int MAX_SLICE_LENGTH = 20000;
+ 
++// ------------------------------------------------------------------ adaptive CPU clock
++// With OverclockAdaptive on, the CPU overclock moves between 1x and the configured Overclock so the
++// host keeps full emulation speed. A fixed 2x clock lets some games (MOH Frontline) hold 60 fps
++// where stock speed drops them to 30, but on a slower host it makes the whole game run in slow
++// motion. There are only two levels, 1x and the configured clock: in between, such a game already
++// tries for 60 fps but can't hold it, which costs more host time than either end, so a gradual
++// climb never gets through. Every boot starts at 1x. After 5 s at full speed with spare CPU-thread
++// time the clock goes up and is on probation for 8 judged 1 s windows: it stays only if speed holds
++// (no two windows below 95%, average at least 98%); otherwise it goes back and the next try waits
++// longer (10 s doubling to 160 s). Outside probation it goes back to 1x after two windows below 95%
++// or five below 98%; doing so within 60 s of a probe passing counts as that probe failing. Pauses, state loads, speed-limit changes, fast-forward
++// and stalls over 100 ms are not judged.
++namespace
++{
++constexpr float AOC_FLOOR = 1.0f;
++constexpr double AOC_BAD = 0.95;          // below this is slow motion
++constexpr double AOC_SLIGHTLY_SLOW = 0.98;
++constexpr double AOC_GOOD = 0.985;        // full speed...
++constexpr double AOC_HEADROOM = 1.08;     // ...with at least ~7% of the CPU thread's time asleep
++constexpr int AOC_GOOD_WINDOWS = 5;
++constexpr int AOC_BAD_WINDOWS = 2;
++constexpr int AOC_SLIGHTLY_SLOW_WINDOWS = 5;
++constexpr int AOC_PROBATION_WINDOWS = 8;
++constexpr int AOC_MAX_HITCH_RUN = 5;
++constexpr int AOC_MAX_FAIL = 5;
++constexpr DT AOC_WINDOW = std::chrono::seconds{1};
++constexpr DT AOC_SETTLE = std::chrono::milliseconds{500};
++constexpr DT AOC_STALL_GAP = std::chrono::milliseconds{100};
++constexpr DT AOC_PAUSE_GAP = std::chrono::milliseconds{500};
++constexpr DT AOC_PROBE_WAIT = std::chrono::seconds{5};
++constexpr DT AOC_FAIL_DECAY = std::chrono::seconds{30};
++// A step down this soon after a probe passed probation counts as that probe failing.
++constexpr DT AOC_PROBE_REGRET = std::chrono::seconds{60};
++// A gap this long (a real pause) also forgets the good/slow window counts.
++constexpr DT AOC_LONG_PAUSE = std::chrono::seconds{5};
++
++}  // namespace
++
++void CoreTimingManager::ApplyOverclockFactor()
++{
++  m_config_oc_factor = m_aoc_level * m_cfg_vi_oc;
++  m_config_oc_inv_factor = 1.0f / m_config_oc_factor;
++  m_aoc_pub_level.store(m_aoc_level, std::memory_order_relaxed);
++}
++
++void CoreTimingManager::RestartAdaptiveOverclockWindow(TimePoint now, bool keep_counters)
++{
++  m_aoc_win_open = false;
++  m_aoc_settle_until = now + AOC_SETTLE;
++  m_aoc_hitch_run = 0;
++  // A state load or speed-limit change only discards the interrupted window, so frequent ones
++  // can't hold the clock at stock; a level change or a long pause starts the counts again.
++  if (!keep_counters)
++  {
++    m_aoc_bad = 0;
++    m_aoc_good = 0;
++    m_aoc_slightly_slow = 0;
++  }
++}
++
++void CoreTimingManager::SetAdaptiveOverclockLevel(float level, TimePoint now, const char* reason,
++                                                  double speed, double headroom, double idle)
++{
++  level = std::clamp(level, AOC_FLOOR, m_cfg_cpu_oc);
++  INFO_LOG_FMT(CORE, "AdaptiveOC {:.2f}->{:.2f} speed={:.3f} headroom={:.3f} idle={:.2f} ({})",
++               m_aoc_level, level, speed, headroom, idle, reason);
++  m_aoc_level = level;
++  m_aoc_apply_pending = true;  // Advance() applies (and publishes) it at the next slice boundary
++  RestartAdaptiveOverclockWindow(now, false);
++}
++
++// Movies and netplay need the same clock on every run: pin the configured clock while determinism
++// is wanted, and start again from stock when it ends. Called at every slice and throttle.
++void CoreTimingManager::UpdateAdaptiveOverclockDeterminism()
++{
++  if (!m_aoc_requested)
++    return;
++  const bool determinism = Core::WantsDeterminism();
++  if (determinism && m_aoc_enabled)
++  {
++    m_aoc_enabled = false;
++    m_aoc_in_probation = false;
++    m_aoc_level = m_cfg_cpu_oc;
++    m_aoc_apply_pending = true;
++    m_aoc_pub_speed.store(0.0f, std::memory_order_relaxed);
++    m_aoc_pub_headroom.store(0.0f, std::memory_order_relaxed);
++  }
++  else if (!determinism && !m_aoc_enabled)
++  {
++    m_aoc_enabled = true;
++    m_aoc_in_probation = false;
++    m_aoc_level = AOC_FLOOR;
++    m_aoc_prev_level = AOC_FLOOR;
++    m_aoc_apply_pending = true;
++    m_aoc_discontinuity.store(true, std::memory_order_relaxed);
++  }
++}
++
++void CoreTimingManager::UpdateAdaptiveOverclock(TimePoint now, s64 ticks)
++{
++  const bool first_call = m_aoc_last_call == TimePoint{};
++  const DT gap = now - m_aoc_last_call;
++  m_aoc_last_call = now;
++
++  const bool paused = !first_call && gap > AOC_PAUSE_GAP;
++  if (m_aoc_discontinuity.exchange(false, std::memory_order_relaxed) || paused)
++  {
++    RestartAdaptiveOverclockWindow(now, !(paused && gap > AOC_LONG_PAUSE));
++    return;
++  }
++  if (now < m_aoc_settle_until)
++    return;
++
++  if (!m_aoc_win_open)
++  {
++    m_aoc_win_open = true;
++    m_aoc_win_time = now;
++    m_aoc_win_ticks = ticks;
++    m_aoc_win_sleep = m_aoc_sleep_total;
++    m_aoc_win_idle = m_idled_cycles;
++    m_aoc_win_max_gap = {};
++    return;
++  }
++  m_aoc_win_max_gap = std::max(m_aoc_win_max_gap, gap);
++  if (now - m_aoc_win_time < AOC_WINDOW)
++    return;
++
++  const double ticks_per_second = m_system.GetSystemTimers().GetTicksPerSecond();
++  const double wall = DT_s(now - m_aoc_win_time).count();
++  const s64 dticks = ticks - m_aoc_win_ticks;
++  const double emulated = static_cast<double>(dticks) / ticks_per_second;
++  const double slept = DT_s(m_aoc_sleep_total - m_aoc_win_sleep).count();
++  const double idle =
++      dticks > 0 ? static_cast<double>(m_idled_cycles - m_aoc_win_idle) / dticks : 0.0;
++  const bool hitch = m_aoc_win_max_gap > AOC_STALL_GAP;
++
++  // The next window starts here.
++  m_aoc_win_time = now;
++  m_aoc_win_ticks = ticks;
++  m_aoc_win_sleep = m_aoc_sleep_total;
++  m_aoc_win_idle = m_idled_cycles;
++  m_aoc_win_max_gap = {};
++
++  if (dticks <= 0 || m_emulation_speed <= 0)
++    return;
++  const double speed = emulated / wall / m_emulation_speed;
++  const double headroom = emulated / std::max(wall - slept, 0.001) / m_emulation_speed;
++  m_aoc_pub_speed.store(static_cast<float>(speed), std::memory_order_relaxed);
++  m_aoc_pub_headroom.store(static_cast<float>(headroom), std::memory_order_relaxed);
++
++  // A stall (shader compile, disc read) says nothing about the clock: skip the window without
++  // touching the counters. After several in a row, judge anyway so constant hitching can't hide a
++  // real overload.
++  if (hitch && m_aoc_hitch_run < AOC_MAX_HITCH_RUN)
++  {
++    ++m_aoc_hitch_run;
++    return;
++  }
++  m_aoc_hitch_run = 0;
++
++  const bool bad = speed < AOC_BAD;
++  const bool slightly_slow = speed < AOC_SLIGHTLY_SLOW;
++  const bool good = speed >= AOC_GOOD && headroom >= AOC_HEADROOM;
++  m_aoc_bad = bad ? m_aoc_bad + 1 : 0;
++  m_aoc_good = good ? m_aoc_good + 1 : 0;
++  m_aoc_slightly_slow = slightly_slow ? m_aoc_slightly_slow + 1 : 0;
++  const auto backoff = [this] { return AOC_PROBE_WAIT * (1 << m_aoc_fail); };
++
++  if (m_aoc_in_probation)
++  {
++    ++m_aoc_probation_windows;
++    m_aoc_probation_speed_sum += speed;
++    const bool done = m_aoc_probation_windows >= AOC_PROBATION_WINDOWS;
++    if (m_aoc_bad >= AOC_BAD_WINDOWS ||
++        (done && m_aoc_probation_speed_sum / m_aoc_probation_windows < AOC_SLIGHTLY_SLOW))
++    {
++      m_aoc_in_probation = false;
++      m_aoc_fail = std::min(m_aoc_fail + 1, AOC_MAX_FAIL);
++      m_aoc_last_fail = now;
++      m_aoc_next_probe = now + backoff();
++      SetAdaptiveOverclockLevel(m_aoc_prev_level, now, "probe failed", speed, headroom, idle);
++      return;
++    }
++    if (!done)
++      return;
++    m_aoc_in_probation = false;  // the new rung holds
++    m_aoc_probe_accepted = now;
++  }
++
++  if (m_aoc_bad >= AOC_BAD_WINDOWS || m_aoc_slightly_slow >= AOC_SLIGHTLY_SLOW_WINDOWS)
++  {
++    if (m_aoc_level <= AOC_FLOOR)
++    {
++      if (!m_aoc_logged_stock)
++        INFO_LOG_FMT(CORE, "AdaptiveOC: below full speed at the stock clock (speed={:.3f})", speed);
++      m_aoc_logged_stock = true;
++      m_aoc_bad = 0;
++      m_aoc_slightly_slow = 0;
++      return;
++    }
++    const bool regret = m_aoc_probe_accepted != TimePoint{} &&
++                        now - m_aoc_probe_accepted < AOC_PROBE_REGRET;
++    if (regret)
++    {
++      // The last probe passed probation but did not last: treat it as failed, so the clock does
++      // not cycle between two rungs without backing off.
++      m_aoc_fail = std::min(m_aoc_fail + 1, AOC_MAX_FAIL);
++      m_aoc_last_fail = now;
++      m_aoc_probe_accepted = {};
++      m_aoc_next_probe = now + backoff();
++    }
++    else
++    {
++      m_aoc_next_probe = std::max(m_aoc_next_probe, now + backoff());
++    }
++    SetAdaptiveOverclockLevel(AOC_FLOOR, now,
++                              m_aoc_bad >= AOC_BAD_WINDOWS ? "below full speed" :
++                                                             "slightly below full speed",
++                              speed, headroom, idle);
++    return;
++  }
++
++  // Forget one failed probe after a quiet spell that is longer than the current backoff, so
++  // repeated failures do reach the longest wait.
++  if (m_aoc_fail > 0 && now - m_aoc_last_fail >= std::max<DT>(AOC_FAIL_DECAY, 2 * backoff()))
++  {
++    --m_aoc_fail;
++    m_aoc_last_fail = now;
++  }
++
++  if (m_aoc_good >= AOC_GOOD_WINDOWS && now >= m_aoc_next_probe && m_aoc_level < m_cfg_cpu_oc)
++  {
++    m_aoc_prev_level = m_aoc_level;
++    SetAdaptiveOverclockLevel(m_cfg_cpu_oc, now, "probe up", speed,
++                              headroom, idle);
++    m_aoc_in_probation = true;
++    m_aoc_probation_windows = 0;
++    m_aoc_probation_speed_sum = 0.0;
++    m_aoc_next_probe = now + AOC_PROBE_WAIT;
++  }
++}
++
+ static void EmptyTimedCallback(Core::System& system, u64 userdata, s64 cyclesLate)
+ {
+ }
+@@ -101,6 +345,24 @@ void CoreTimingManager::Init()
+   m_event_fifo_id = 0;
+   m_ev_lost = RegisterEvent("_lost_event", &EmptyTimedCallback);
+ 
++  // Every boot starts the adaptive clock at stock speed (RefreshConfig sees it switch on).
++  m_aoc_enabled = false;
++  m_aoc_requested = false;
++  m_aoc_apply_pending = false;
++  m_aoc_level = AOC_FLOOR;
++  m_aoc_prev_level = AOC_FLOOR;
++  m_aoc_fail = 0;
++  m_aoc_in_probation = false;
++  m_aoc_logged_stock = false;
++  m_aoc_last_call = {};
++  m_aoc_last_fail = {};
++  m_aoc_probe_accepted = {};
++  m_aoc_sleep_total = {};
++  m_aoc_next_probe = Clock::now() + AOC_PROBE_WAIT;
++  m_aoc_pub_speed.store(0.0f, std::memory_order_relaxed);
++  m_aoc_pub_headroom.store(0.0f, std::memory_order_relaxed);
++  m_aoc_discontinuity.store(true, std::memory_order_relaxed);
++
+   m_registered_config_callback_id =
+       CPUThreadConfigCallback::AddConfigChangedCallback([this]() { RefreshConfig(); });
+   RefreshConfig();
+@@ -136,11 +398,41 @@ void CoreTimingManager::Shutdown()
+ 
+ void CoreTimingManager::RefreshConfig()
+ {
+-  m_config_oc_factor =
+-      (Config::Get(Config::MAIN_OVERCLOCK_ENABLE) ? Config::Get(Config::MAIN_OVERCLOCK) : 1.0f) *
+-      (Config::Get(Config::MAIN_VI_OVERCLOCK_ENABLE) ? Config::Get(Config::MAIN_VI_OVERCLOCK) :
+-                                                       1.0f);
+-  m_config_oc_inv_factor = 1.0f / m_config_oc_factor;
++  m_cfg_cpu_oc =
++      Config::Get(Config::MAIN_OVERCLOCK_ENABLE) ? Config::Get(Config::MAIN_OVERCLOCK) : 1.0f;
++  m_cfg_vi_oc =
++      Config::Get(Config::MAIN_VI_OVERCLOCK_ENABLE) ? Config::Get(Config::MAIN_VI_OVERCLOCK) : 1.0f;
++  // Adaptive only raises the clock, so it needs a configured ceiling above stock.
++  const bool was_enabled = m_aoc_enabled;
++  const float old_ceiling = m_aoc_prev_ceiling;
++  m_aoc_prev_ceiling = m_cfg_cpu_oc;
++  m_aoc_requested = Config::Get(Config::MAIN_OVERCLOCK_ADAPTIVE) && m_cfg_cpu_oc > AOC_FLOOR;
++  m_aoc_enabled = m_aoc_requested && !Core::WantsDeterminism();
++  if (!m_aoc_enabled)
++  {
++    m_aoc_level = m_cfg_cpu_oc;
++    m_aoc_in_probation = false;
++    m_aoc_pub_speed.store(0.0f, std::memory_order_relaxed);
++    m_aoc_pub_headroom.store(0.0f, std::memory_order_relaxed);
++  }
++  else
++  {
++    if (!was_enabled)
++    {
++      m_aoc_level = AOC_FLOOR;
++      m_aoc_prev_level = AOC_FLOOR;
++    }
++    if (!was_enabled || old_ceiling != m_cfg_cpu_oc)
++    {
++      m_aoc_in_probation = false;
++      m_aoc_discontinuity.store(true, std::memory_order_relaxed);
++    }
++    // Keep the current level across unrelated config changes.
++    m_aoc_level = std::clamp(m_aoc_level, AOC_FLOOR, m_cfg_cpu_oc);
++    m_aoc_prev_level = std::clamp(m_aoc_prev_level, AOC_FLOOR, m_cfg_cpu_oc);
++  }
++  m_aoc_apply_pending = false;
++  ApplyOverclockFactor();
+   m_config_sync_on_skip_idle = Config::Get(Config::MAIN_SYNC_ON_SKIP_IDLE);
+   m_config_rush_frame_presentation = Config::Get(Config::MAIN_RUSH_FRAME_PRESENTATION);
+ 
+@@ -355,6 +647,13 @@ void CoreTimingManager::Advance()
+ 
+   int cyclesExecuted = m_globals.slice_length - DowncountToCycles(ppc_state.downcount);
+   m_globals.global_timer += cyclesExecuted;
++  UpdateAdaptiveOverclockDeterminism();
++  if (m_aoc_apply_pending)
++  {
++    // An adaptive clock change staged by Throttle() during the last slice starts here.
++    m_aoc_apply_pending = false;
++    ApplyOverclockFactor();
++  }
+   m_last_oc_factor = m_config_oc_factor;
+   m_globals.last_OC_factor_inverted = m_config_oc_inv_factor;
+   m_globals.slice_length = MAX_SLICE_LENGTH;
+@@ -423,6 +722,7 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
+     // Count amount of time sleeping for analytics
+     const TimePoint time_after_sleep = Clock::now();
+     m_system.GetPerfMetrics().CountThrottleSleep(time_after_sleep - time);
++    m_aoc_sleep_total += time_after_sleep - time;
+   }
+   else
+   {
+@@ -436,6 +736,7 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
+ void CoreTimingManager::Throttle(const s64 target_cycle)
+ {
+   const TimePoint time = Clock::now();
++  UpdateAdaptiveOverclockDeterminism();
+ 
+   const bool already_throttled =
+       m_throttled_after_presentation.exchange(true, std::memory_order_relaxed);
+@@ -473,6 +774,9 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
+     m_throttle_reference_time += std::chrono::seconds{sec_adj};
+   }
+ 
++  if (m_aoc_enabled)
++    UpdateAdaptiveOverclock(time, target_cycle);
++
+   TimePoint target_time = CalculateTargetHostTimeInternal(target_cycle);
+ 
+   const TimePoint min_target = time - m_max_fallback;
+@@ -496,6 +800,8 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
+ 
+ void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)
+ {
++  if (new_speed != m_emulation_speed)
++    m_aoc_discontinuity.store(true, std::memory_order_relaxed);
+   m_emulation_speed = new_speed;
+ 
+   const u32 new_clock_per_sec =
+@@ -515,6 +821,8 @@ void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)
+ 
+ void CoreTimingManager::ResetThrottle(s64 cycle)
+ {
++  // Called from the host thread too (state hook): only flag it for the adaptive clock.
++  m_aoc_discontinuity.store(true, std::memory_order_relaxed);
+   m_throttle_reference_cycle = cycle;
+   m_throttle_reference_time = Clock::now();
+ }
+diff --git a/Source/Core/Core/CoreTiming.h b/Source/Core/Core/CoreTiming.h
+index 29d636e..a282d44 100644
+--- a/Source/Core/Core/CoreTiming.h
++++ b/Source/Core/Core/CoreTiming.h
+@@ -16,6 +16,7 @@
+ // inside callback:
+ //   ScheduleEvent(periodInCycles - cyclesLate, callback, "whatever")
+ 
++#include <atomic>
+ #include <mutex>
+ #include <string>
+ #include <tuple>
+@@ -108,6 +109,14 @@ public:
+ 
+   void DoState(PointerWrap& p);
+ 
++  // Adaptive CPU clock telemetry; safe to read from any thread.
++  float GetAdaptiveOverclock() const { return m_aoc_pub_level.load(std::memory_order_relaxed); }
++  float GetAdaptiveOverclockSpeed() const { return m_aoc_pub_speed.load(std::memory_order_relaxed); }
++  float GetAdaptiveOverclockHeadroom() const
++  {
++    return m_aoc_pub_headroom.load(std::memory_order_relaxed);
++  }
++
+   // Returns the event_type identifier. if name is not unique, an existing event_type will be
+   // discarded.
+   EventType* RegisterEvent(const std::string& name, TimedCallback callback);
+@@ -211,6 +220,51 @@ private:
+   bool m_config_sync_on_skip_idle = false;
+   bool m_config_rush_frame_presentation = false;
+ 
++  // Adaptive CPU clock (OverclockAdaptive). The controller runs on the CPU thread from Throttle(),
++  // which VI events call from inside Advance(); it only stages a new level, and Advance() applies it
++  // to m_config_oc_factor before copying that into m_last_oc_factor, so a level change always
++  // starts a slice (the StaticRecomp guest timebase reads GetOverclock() after Advance).
++  // Everything here is CPU-thread only except the atomics.
++  void ApplyOverclockFactor();
++  void UpdateAdaptiveOverclock(TimePoint now, s64 ticks);
++  void UpdateAdaptiveOverclockDeterminism();
++  void RestartAdaptiveOverclockWindow(TimePoint now, bool keep_counters);
++  void SetAdaptiveOverclockLevel(float level, TimePoint now, const char* reason, double speed,
++                                 double headroom, double idle);
++  float m_cfg_cpu_oc = 1.0f;  // configured CPU overclock: the adaptive ceiling
++  float m_cfg_vi_oc = 1.0f;
++  float m_aoc_prev_ceiling = 0.0f;
++  bool m_aoc_requested = false;  // OverclockAdaptive on with a ceiling above stock
++  bool m_aoc_enabled = false;    // ...and not suspended for determinism (movies, netplay)
++  bool m_aoc_apply_pending = false;
++  float m_aoc_level = 1.0f;
++  float m_aoc_prev_level = 1.0f;
++  bool m_aoc_in_probation = false;
++  int m_aoc_probation_windows = 0;
++  double m_aoc_probation_speed_sum = 0.0;
++  bool m_aoc_win_open = false;
++  bool m_aoc_logged_stock = false;
++  int m_aoc_bad = 0;
++  int m_aoc_good = 0;
++  int m_aoc_slightly_slow = 0;
++  int m_aoc_hitch_run = 0;
++  int m_aoc_fail = 0;
++  TimePoint m_aoc_settle_until{};
++  TimePoint m_aoc_next_probe{};
++  TimePoint m_aoc_last_fail{};
++  TimePoint m_aoc_probe_accepted{};  // when the last probe passed probation
++  TimePoint m_aoc_last_call{};
++  TimePoint m_aoc_win_time{};
++  s64 m_aoc_win_ticks = 0;
++  s64 m_aoc_win_idle = 0;
++  DT m_aoc_win_sleep{};
++  DT m_aoc_win_max_gap{};
++  DT m_aoc_sleep_total{};  // CPU-thread throttle sleep, summed in SleepUntil
++  std::atomic<bool> m_aoc_discontinuity{true};  // set from any thread (ResetThrottle)
++  std::atomic<float> m_aoc_pub_level{1.0f};
++  std::atomic<float> m_aoc_pub_speed{0.0f};
++  std::atomic<float> m_aoc_pub_headroom{0.0f};
++
+   s64 m_throttle_reference_cycle = 0;
+   TimePoint m_throttle_reference_time = Clock::now();
+   u32 m_throttle_adj_clock_per_sec = 0;
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
 index e3581cc..e22a027 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp

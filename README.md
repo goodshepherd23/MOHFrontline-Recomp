@@ -208,8 +208,11 @@ dropping. The game's frame rate is the GameCube game's own (it can't be raised).
 At some view angles the game itself drops from 60 to 30 fps: its emulated CPU can't finish a frame in one
 screen refresh, as on a real GameCube (issue #12). The kit runs the emulated CPU at 2x clock and skips the
 game's wait-for-frame spin, which keeps those views near 60 fps (53–59 fps measured on an i5-12600KF, against
-36–45 at stock). The 2x clock costs about a third of a CPU core more. On a slower CPU, if the game runs below full
-speed, set `Overclock = 1.0` under `[Core]` in `user\GameSettings\GMFE69.ini`.
+36–45 at stock). The clock is adaptive: every launch starts at the stock clock and switches to 2x once your PC has
+spare time, then switches back if the game would fall below full speed. On a fast CPU it sits at 2x; on a slower
+one it stays at the stock clock instead of running in slow motion. The window title shows `CPU 2.00x` while the
+clock is raised. Under `[Core]` in `user\GameSettings\GMFE69.ini`, `OverclockAdaptive = False` keeps a fixed
+`Overclock`, and `Overclock = 1.0` always uses the stock clock.
 
 The game's movies use the VP6 codec, which Dolphin draws with vertical stripes unless "Manual Texture
 Sampling" is on. The kit turns it on for this game (`user\GameSettings\GMFE69.ini`). Stock Dolphin has no

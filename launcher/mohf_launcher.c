@@ -689,5 +689,14 @@ int WINAPI wWinMain(HINSTANCE a, HINSTANCE b, PWSTR args, int show) {
         WritePrivateProfileStringW(L"Core", L"StaticRecompIdlePC", L"2147596588", game_ini);
         WritePrivateProfileStringW(L"Launcher", L"Overclock2x", L"1", launcher_ini);
     }
+    /* v0.3.3, also once: a fixed 2x clock ran in slow motion on slower PCs (issue #12). The runtime
+     * now adapts the clock between 1x and Overclock to what the PC can keep at full speed. Only
+     * added when the key is missing, and Overclock is left alone: a player who set 1.0 keeps it. */
+    if (!ini_bool(launcher_ini, L"Launcher", L"AdaptiveClock", 0)) {
+        wchar_t cur[16];
+        GetPrivateProfileStringW(L"Core", L"OverclockAdaptive", L"", cur, 16, game_ini);
+        if (!cur[0]) WritePrivateProfileStringW(L"Core", L"OverclockAdaptive", L"True", game_ini);
+        WritePrivateProfileStringW(L"Launcher", L"AdaptiveClock", L"1", launcher_ini);
+    }
     return play(args);
 }
