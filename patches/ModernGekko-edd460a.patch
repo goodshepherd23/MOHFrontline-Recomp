@@ -11,18 +11,20 @@ index c0548a0..c710db7 100644
          vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
      target_include_directories(moderngekko-run PRIVATE
 diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
-index f9b5405..767fbcc 100644
+index f9b5405..927edef 100644
 --- a/src/runtime/dolphin_runtime.cpp
 +++ b/src/runtime/dolphin_runtime.cpp
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,9 @@
  #include "Core/Config/GraphicsSettings.h"
  #include "Core/Config/MainSettings.h"
  #include "Core/Core.h"
 +#include "Core/CoreTiming.h"
++#include "AudioCommon/Mixer.h"
++#include "AudioCommon/SoundStream.h"
  #include "Core/HW/GBACore.h"
  #include "Core/HW/Memmap.h"
  #include "Core/Host.h"
-@@ -65,7 +66,15 @@ std::string FormatWindowTitle(const std::string &title, double fps) {
+@@ -65,7 +68,15 @@ std::string FormatWindowTitle(const std::string &title, double fps) {
    if (!std::isfinite(fps) || fps < 0.0)
      fps = 0.0;
    const auto now = std::chrono::steady_clock::now();
@@ -39,7 +41,7 @@ index f9b5405..767fbcc 100644
    const NetPlay::InputWaitTelemetry telemetry =
        NetPlay::NetPlayClient::GetInputWaitTelemetry();
    if (!telemetry.active) {
-@@ -416,6 +425,10 @@ void WriteAutomationStatus(const std::filesystem::path& root, ImplT& impl)
+@@ -416,6 +427,12 @@ void WriteAutomationStatus(const std::filesystem::path& root, ImplT& impl)
      status.fps = perf.GetFPS();
      status.vps = perf.GetVPS();
      status.speed = perf.GetSpeed();
@@ -47,10 +49,12 @@ index f9b5405..767fbcc 100644
 +    status.cpu_clock = core_timing.GetAdaptiveOverclock();
 +    status.clock_speed = core_timing.GetAdaptiveOverclockSpeed();
 +    status.clock_headroom = core_timing.GetAdaptiveOverclockHeadroom();
++    if (const SoundStream* sound = Core::System::GetInstance().GetSoundStream())
++      status.audio_underruns = sound->GetMixer()->GetDMAUnderruns();
    }
    status.frame_count =
        impl.automation_state.frame_count.load(std::memory_order_relaxed);
-@@ -666,8 +679,14 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+@@ -666,8 +683,14 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
      Config::SetBase(Config::GFX_EFB_SCALE,
                      *impl->config.graphics.internal_resolution_scale);
    Config::SetBase(Config::GFX_SHADER_CACHE, true);
@@ -67,7 +71,7 @@ index f9b5405..767fbcc 100644
    Config::SetBase(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, true);
    const std::vector<std::string> audio_backends =
        AudioCommon::GetSoundBackends();
-@@ -700,11 +719,18 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+@@ -700,11 +723,18 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
      recomp_source = StaticRecompModuleSource::Attached(
          reinterpret_cast<const StaticRecompModuleDesc *>(
              impl->config.module.descriptor));
@@ -210,24 +214,25 @@ index 4b2345f..679baf5 100644
      return true;
    return std::ranges::any_of(m_impl->pending_returns,
 diff --git a/tools/automation_protocol.cpp b/tools/automation_protocol.cpp
-index 25f4167..e1b08e5 100644
+index 25f4167..93a9a2e 100644
 --- a/tools/automation_protocol.cpp
 +++ b/tools/automation_protocol.cpp
-@@ -517,6 +517,9 @@ std::string FormatStatus(const Status& status)
+@@ -517,6 +517,10 @@ std::string FormatStatus(const Status& status)
    output << "fps=" << status.fps << '\n';
    output << "vps=" << status.vps << '\n';
    output << "speed=" << status.speed << '\n';
 +  output << "cpu_clock=" << status.cpu_clock << '\n';
 +  output << "clock_speed=" << status.clock_speed << '\n';
 +  output << "clock_headroom=" << status.clock_headroom << '\n';
++  output << "audio_underruns=" << status.audio_underruns << '\n';
    output << "frame_count=" << status.frame_count << '\n';
    output << "present_count=" << status.present_count << '\n';
    output << "title=" << status.title << '\n';
 diff --git a/tools/automation_protocol.hpp b/tools/automation_protocol.hpp
-index 2396f01..a6c298e 100644
+index 2396f01..8e2c387 100644
 --- a/tools/automation_protocol.hpp
 +++ b/tools/automation_protocol.hpp
-@@ -52,6 +52,10 @@ struct Status
+@@ -52,6 +52,12 @@ struct Status
    double fps = 0.0;
    double vps = 0.0;
    double speed = 0.0;
@@ -235,6 +240,8 @@ index 2396f01..a6c298e 100644
 +  double cpu_clock = 1.0;
 +  double clock_speed = 0.0;
 +  double clock_headroom = 0.0;
++  // Times the sound buffer ran empty.
++  std::uint32_t audio_underruns = 0;
    std::uint64_t frame_count = 0;
    std::uint64_t present_count = 0;
    std::string title;

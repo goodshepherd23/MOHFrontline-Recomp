@@ -19,6 +19,48 @@ index 345b960..5a36cf7 100644
  void ppc_system_call_exception(CPUState* cpu, u32 cia) {
      ppc_take_exception(cpu, PPC_EXC_SYSTEM_CALL, PPC_VECTOR_SYSTEM_CALL, cia + 4u, 0);
  }
+diff --git a/Source/Core/AudioCommon/Mixer.cpp b/Source/Core/AudioCommon/Mixer.cpp
+index a57b602..795b550 100644
+--- a/Source/Core/AudioCommon/Mixer.cpp
++++ b/Source/Core/AudioCommon/Mixer.cpp
+@@ -568,6 +568,7 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
+   std::size_t next_tail = (tail + 1) & GRANULE_QUEUE_MASK;
+   if (next_tail == head)
+   {
++    m_underruns.fetch_add(1, std::memory_order_relaxed);
+     // Only fill gaps when running to prevent stutter on pause.
+     const bool is_running = Core::GetState(Core::System::GetInstance()) == Core::State::Running;
+     if (m_mixer->m_config_fill_audio_gaps && is_running)
+diff --git a/Source/Core/AudioCommon/Mixer.h b/Source/Core/AudioCommon/Mixer.h
+index aca334b..68cf926 100644
+--- a/Source/Core/AudioCommon/Mixer.h
++++ b/Source/Core/AudioCommon/Mixer.h
+@@ -59,6 +59,9 @@ public:
+   // 54000000 doesn't work here as it doesn't evenly divide with 32000, but 108000000 does
+   static constexpr u64 FIXED_SAMPLE_RATE_DIVIDEND = 54000000 * 2;
+ 
++  // Times the game's sound ran out and a gap was filled; safe to read from any thread.
++  u32 GetDMAUnderruns() const { return m_dma_mixer.GetUnderruns(); }
++
+ private:
+   const std::size_t SURROUND_CHANNELS = 6;
+ 
+@@ -131,6 +134,7 @@ private:
+ 
+     void SetVolume(u32 lvolume, u32 rvolume);
+     std::pair<s32, s32> GetVolume() const;
++    u32 GetUnderruns() const { return m_underruns.load(std::memory_order_relaxed); }
+ 
+   private:
+     Mixer* m_mixer;
+@@ -151,6 +155,7 @@ private:
+     std::atomic<std::size_t> m_queue_tail{0};
+     std::atomic<bool> m_queue_fading{false};
+     std::atomic<bool> m_queue_looping{false};
++    std::atomic<u32> m_underruns{0};
+     float m_fade_volume = 1.0;
+ 
+     void Enqueue();
 diff --git a/Source/Core/Common/BlockingLoop.h b/Source/Core/Common/BlockingLoop.h
 index 472a84b..3b26257 100644
 --- a/Source/Core/Common/BlockingLoop.h
@@ -121,18 +163,19 @@ index e58579e..5d13300 100644
    if (!system.GetDSP().GetDSPEmulator()->Initialize(system.IsWii(),
                                                      Config::Get(Config::MAIN_DSP_THREAD)))
 diff --git a/Source/Core/Core/CoreTiming.cpp b/Source/Core/Core/CoreTiming.cpp
-index 26e9973..9ad07f3 100644
+index 26e9973..b9c51c7 100644
 --- a/Source/Core/Core/CoreTiming.cpp
 +++ b/Source/Core/Core/CoreTiming.cpp
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,8 @@
  #include "Core/CoreTiming.h"
  
  #include <algorithm>
 +#include <cmath>
++#include <cstdlib>
  #include <mutex>
  #include <string>
  #include <unordered_map>
-@@ -20,6 +21,7 @@
+@@ -20,6 +22,7 @@
  #include "Core/Achievements/AchievementManager.h"
  #include "Core/CPUThreadConfigCallback.h"
  #include "Core/Config/MainSettings.h"
@@ -140,7 +183,7 @@ index 26e9973..9ad07f3 100644
  #include "Core/Core.h"
  #include "Core/HW/SystemTimers.h"
  #include "Core/PowerPC/PowerPC.h"
-@@ -36,6 +38,248 @@ namespace CoreTiming
+@@ -36,6 +39,288 @@ namespace CoreTiming
  {
  static constexpr int MAX_SLICE_LENGTH = 20000;
  
@@ -156,6 +199,9 @@ index 26e9973..9ad07f3 100644
 +// longer (10 s doubling to 160 s). Outside probation it goes back to 1x after two windows below 95%
 +// or five below 98%; doing so within 60 s of a probe passing counts as that probe failing. Pauses, state loads, speed-limit changes, fast-forward
 +// and stalls over 100 ms are not judged.
++// Those windows take seconds, and the sound breaks up all that time. So above stock the game is
++// also watched at every throttle: once it has fallen AOC_MAX_LAG behind real time, the clock goes
++// back at once. That is just under MaxFallback (100 ms), up to which the throttle catches up again.
 +namespace
 +{
 +constexpr float AOC_FLOOR = 1.0f;
@@ -177,6 +223,9 @@ index 26e9973..9ad07f3 100644
 +constexpr DT AOC_FAIL_DECAY = std::chrono::seconds{30};
 +// A step down this soon after a probe passed probation counts as that probe failing.
 +constexpr DT AOC_PROBE_REGRET = std::chrono::seconds{60};
++constexpr DT AOC_MAX_LAG = std::chrono::milliseconds{90};
++// Share of real time forgiven, so a tiny steady shortfall is left to the 1 s windows.
++constexpr double AOC_LAG_LEAK = 0.01;
 +// A gap this long (a real pause) also forgets the good/slow window counts.
 +constexpr DT AOC_LONG_PAUSE = std::chrono::seconds{5};
 +
@@ -194,6 +243,7 @@ index 26e9973..9ad07f3 100644
 +  m_aoc_win_open = false;
 +  m_aoc_settle_until = now + AOC_SETTLE;
 +  m_aoc_hitch_run = 0;
++  m_aoc_lag = 0.0;
 +  // A state load or speed-limit change only discards the interrupted window, so frequent ones
 +  // can't hold the clock at stock; a level change or a long pause starts the counts again.
 +  if (!keep_counters)
@@ -246,7 +296,9 @@ index 26e9973..9ad07f3 100644
 +{
 +  const bool first_call = m_aoc_last_call == TimePoint{};
 +  const DT gap = now - m_aoc_last_call;
++  const s64 call_ticks = ticks - m_aoc_last_ticks;
 +  m_aoc_last_call = now;
++  m_aoc_last_ticks = ticks;
 +
 +  const bool paused = !first_call && gap > AOC_PAUSE_GAP;
 +  if (m_aoc_discontinuity.exchange(false, std::memory_order_relaxed) || paused)
@@ -254,6 +306,37 @@ index 26e9973..9ad07f3 100644
 +    RestartAdaptiveOverclockWindow(now, !(paused && gap > AOC_LONG_PAUSE));
 +    return;
 +  }
++
++  static const bool s_fast_bail = [] {
++    const char* v = std::getenv("MG_AOC_FAST");
++    return !v || v[0] != '0';
++  }();
++  if (s_fast_bail && m_aoc_level > AOC_FLOOR && !m_aoc_apply_pending && m_emulation_speed > 0)
++  {
++    // Runs during the settle time too. A single long stall is not the clock's fault.
++    if (!first_call && call_ticks > 0 && gap <= AOC_STALL_GAP)
++    {
++      const double emulated =
++          call_ticks / (m_system.GetSystemTimers().GetTicksPerSecond() * m_emulation_speed);
++      m_aoc_lag = std::max(0.0, m_aoc_lag + DT_s(gap).count() * (1.0 - AOC_LAG_LEAK) - emulated);
++    }
++    if (m_aoc_lag > DT_s(AOC_MAX_LAG).count())
++    {
++      const bool recent = m_aoc_probe_accepted != TimePoint{} &&
++                          now - m_aoc_probe_accepted < AOC_PROBE_REGRET;
++      if (m_aoc_in_probation || recent)
++      {
++        m_aoc_fail = std::min(m_aoc_fail + 1, AOC_MAX_FAIL);
++        m_aoc_last_fail = now;
++      }
++      m_aoc_in_probation = false;
++      m_aoc_probe_accepted = {};
++      m_aoc_next_probe = now + AOC_PROBE_WAIT * (1 << m_aoc_fail);
++      SetAdaptiveOverclockLevel(AOC_FLOOR, now, "fell behind", 0.0, 0.0, 0.0);
++      return;
++    }
++  }
++
 +  if (now < m_aoc_settle_until)
 +    return;
 +
@@ -389,7 +472,7 @@ index 26e9973..9ad07f3 100644
  static void EmptyTimedCallback(Core::System& system, u64 userdata, s64 cyclesLate)
  {
  }
-@@ -101,6 +345,24 @@ void CoreTimingManager::Init()
+@@ -101,6 +386,24 @@ void CoreTimingManager::Init()
    m_event_fifo_id = 0;
    m_ev_lost = RegisterEvent("_lost_event", &EmptyTimedCallback);
  
@@ -414,7 +497,7 @@ index 26e9973..9ad07f3 100644
    m_registered_config_callback_id =
        CPUThreadConfigCallback::AddConfigChangedCallback([this]() { RefreshConfig(); });
    RefreshConfig();
-@@ -136,11 +398,41 @@ void CoreTimingManager::Shutdown()
+@@ -136,11 +439,41 @@ void CoreTimingManager::Shutdown()
  
  void CoreTimingManager::RefreshConfig()
  {
@@ -461,7 +544,7 @@ index 26e9973..9ad07f3 100644
    m_config_sync_on_skip_idle = Config::Get(Config::MAIN_SYNC_ON_SKIP_IDLE);
    m_config_rush_frame_presentation = Config::Get(Config::MAIN_RUSH_FRAME_PRESENTATION);
  
-@@ -355,6 +647,13 @@ void CoreTimingManager::Advance()
+@@ -355,6 +688,13 @@ void CoreTimingManager::Advance()
  
    int cyclesExecuted = m_globals.slice_length - DowncountToCycles(ppc_state.downcount);
    m_globals.global_timer += cyclesExecuted;
@@ -475,7 +558,7 @@ index 26e9973..9ad07f3 100644
    m_last_oc_factor = m_config_oc_factor;
    m_globals.last_OC_factor_inverted = m_config_oc_inv_factor;
    m_globals.slice_length = MAX_SLICE_LENGTH;
-@@ -423,6 +722,7 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
+@@ -423,6 +763,7 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
      // Count amount of time sleeping for analytics
      const TimePoint time_after_sleep = Clock::now();
      m_system.GetPerfMetrics().CountThrottleSleep(time_after_sleep - time);
@@ -483,7 +566,7 @@ index 26e9973..9ad07f3 100644
    }
    else
    {
-@@ -436,6 +736,7 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
+@@ -436,6 +777,7 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
  void CoreTimingManager::Throttle(const s64 target_cycle)
  {
    const TimePoint time = Clock::now();
@@ -491,7 +574,7 @@ index 26e9973..9ad07f3 100644
  
    const bool already_throttled =
        m_throttled_after_presentation.exchange(true, std::memory_order_relaxed);
-@@ -473,6 +774,9 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
+@@ -473,6 +815,9 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
      m_throttle_reference_time += std::chrono::seconds{sec_adj};
    }
  
@@ -501,7 +584,7 @@ index 26e9973..9ad07f3 100644
    TimePoint target_time = CalculateTargetHostTimeInternal(target_cycle);
  
    const TimePoint min_target = time - m_max_fallback;
-@@ -496,6 +800,8 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
+@@ -496,6 +841,8 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
  
  void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)
  {
@@ -510,7 +593,7 @@ index 26e9973..9ad07f3 100644
    m_emulation_speed = new_speed;
  
    const u32 new_clock_per_sec =
-@@ -515,6 +821,8 @@ void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)
+@@ -515,6 +862,8 @@ void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)
  
  void CoreTimingManager::ResetThrottle(s64 cycle)
  {
@@ -520,7 +603,7 @@ index 26e9973..9ad07f3 100644
    m_throttle_reference_time = Clock::now();
  }
 diff --git a/Source/Core/Core/CoreTiming.h b/Source/Core/Core/CoreTiming.h
-index 29d636e..a282d44 100644
+index 29d636e..d2d2554 100644
 --- a/Source/Core/Core/CoreTiming.h
 +++ b/Source/Core/Core/CoreTiming.h
 @@ -16,6 +16,7 @@
@@ -546,7 +629,7 @@ index 29d636e..a282d44 100644
    // Returns the event_type identifier. if name is not unique, an existing event_type will be
    // discarded.
    EventType* RegisterEvent(const std::string& name, TimedCallback callback);
-@@ -211,6 +220,51 @@ private:
+@@ -211,6 +220,53 @@ private:
    bool m_config_sync_on_skip_idle = false;
    bool m_config_rush_frame_presentation = false;
  
@@ -584,6 +667,8 @@ index 29d636e..a282d44 100644
 +  TimePoint m_aoc_last_fail{};
 +  TimePoint m_aoc_probe_accepted{};  // when the last probe passed probation
 +  TimePoint m_aoc_last_call{};
++  s64 m_aoc_last_ticks = 0;
++  double m_aoc_lag = 0.0;  // seconds behind real time since the last clock change
 +  TimePoint m_aoc_win_time{};
 +  s64 m_aoc_win_ticks = 0;
 +  s64 m_aoc_win_idle = 0;
