@@ -697,7 +697,7 @@ index 006c8ed..942743c 100644
    bool IsBNE() const;
  
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
-index e3581cc..cf690ec 100644
+index e3581cc..e4ca94b 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
 +++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
 @@ -17,6 +17,8 @@
@@ -737,6 +737,18 @@ index e3581cc..cf690ec 100644
    std::vector<std::pair<u32, u64>> dispatch_samples(m_dispatch_samples.begin(),
                                                      m_dispatch_samples.end());
    std::sort(dispatch_samples.begin(), dispatch_samples.end(),
+@@ -339,7 +347,10 @@ void StaticRecompCore::LoadModule()
+       ChunkContainsHostCall(i);
+   }
+ 
+-  std::fprintf(stderr, "[staticrecomp] module loaded: %s entry=0x%08X\n", path.c_str(),
++  // Local change: the file name only. Players attach this log to reports, and the folder can hold
++  // their name.
++  std::fprintf(stderr, "[staticrecomp] module loaded: %s entry=0x%08X\n",
++               path.substr(path.find_last_of("/\\") + 1).c_str(),
+                desc->entry_point);
+   NOTICE_LOG_FMT(POWERPC,
+                  "StaticRecomp: loaded module '{}' (game_id={} entry=0x{:08X} "
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
 index d084fea..57cb244 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
@@ -1558,10 +1570,63 @@ index 5ce120e..bf7685e 100644
    uint wrap_t = {};
    bool mag_linear = {} != 0u;
 diff --git a/Source/Core/VideoCommon/ShaderCache.cpp b/Source/Core/VideoCommon/ShaderCache.cpp
-index 565e4f4..57d31cc 100644
+index 565e4f4..a556e61 100644
 --- a/Source/Core/VideoCommon/ShaderCache.cpp
 +++ b/Source/Core/VideoCommon/ShaderCache.cpp
-@@ -429,6 +429,9 @@ void ShaderCache::CompileMissingPipelines()
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoCommon/ShaderCache.h"
+ 
++#include <chrono>
++#include <cstdio>
+ #include <utility>
+ 
+ #include <fmt/format.h>
+@@ -170,7 +172,29 @@ void ShaderCache::WaitForAsyncCompiler()
+ {
+   bool running = true;
+ 
+-  constexpr auto update_ui_progress = [](size_t completed, size_t total) {
++  // Local change: progress in the log, so a long wait can be told apart from a hang.
++  using LogClock = std::chrono::steady_clock;
++  const auto log_start = LogClock::now();
++  auto log_last = log_start;
++  const auto log_seconds = [&] {
++    return std::chrono::duration<double>(LogClock::now() - log_start).count();
++  };
++  const bool log_work = m_async_shader_compiler->HasPendingWork();
++  if (log_work)
++  {
++    std::fprintf(stderr, "[log] preparing shaders\n");
++    std::fflush(stderr);
++  }
++
++  const auto update_ui_progress = [&](size_t completed, size_t total) {
++    if (LogClock::now() - log_last >= std::chrono::seconds(10))
++    {
++      log_last = LogClock::now();
++      std::fprintf(stderr, "[log] preparing shaders: %zu of %zu after %.0f s\n", completed, total,
++                   log_seconds());
++      std::fflush(stderr);
++    }
++
+     const float center_x = ImGui::GetIO().DisplaySize.x * 0.5f;
+     const float center_y = ImGui::GetIO().DisplaySize.y * 0.5f;
+     const float scale = ImGui::GetIO().DisplayFramebufferScale.x;
+@@ -200,6 +224,12 @@ void ShaderCache::WaitForAsyncCompiler()
+ 
+     m_async_shader_compiler->RetrieveWorkItems();
+   }
++  if (log_work)
++  {
++    std::fprintf(stderr, "[log] shaders %s after %.1f s\n", running ? "ready" : "interrupted",
++                 log_seconds());
++    std::fflush(stderr);
++  }
+ 
+   // An extra Present to clear the screen
+   g_presenter->Present();
+@@ -429,6 +459,9 @@ void ShaderCache::CompileMissingPipelines()
      if (!it.second.first)
        QueuePipelineCompile(it.first, COMPILE_PRIORITY_SHADERCACHE_PIPELINE);
    }
