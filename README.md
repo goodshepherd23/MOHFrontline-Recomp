@@ -240,6 +240,12 @@ Other speed work, none of which changes what the game does:
 - **No mod lookups without mods**, a leaner path for the game's graphics commands, and a runtime built with
   whole-program optimization.
 
+## Reporting a problem
+
+Please attach `game.log` from the data folder (the one with `game`, `module` and `user`). Since v0.3.7 it records the
+version, your PC and settings, shader preparation, the speed and any sound gaps while you play, whether the picture
+stopped, and how the game ended. It covers the last session only, and holds no user name or folder path.
+
 ## Known issues
 
 - **Speed:** see above. It is the main open issue.

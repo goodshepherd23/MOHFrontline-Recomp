@@ -517,6 +517,14 @@ static int clean_shutdown(const wchar_t *log) {
     return strstr(buf, "[staticrecomp] shutdown:") != NULL;
 }
 
+/* Adds one line to game.log after the game has closed, so a report shows how the session ended.
+ * No such line means this launcher was closed too, or the PC went down. */
+static void log_end(const wchar_t *log, const char *text) {
+    FILE *f = _wfopen(log, L"ab"); if (!f) return;
+    fprintf(f, "[log] %s\r\n", text);
+    fclose(f);
+}
+
 static DWORD g_pid;
 static HWND g_window;
 static BOOL CALLBACK find_window(HWND w, LPARAM lp) {
@@ -593,6 +601,7 @@ static int play(const wchar_t *args) {
     SetEnvironmentVariableW(L"MOHF_UNLOCK_ALL", ini_bool(launcher_ini, L"Cheats", L"UnlockAll", 0) ? L"1" : NULL);
     SetEnvironmentVariableW(L"MOHF_INVINCIBLE", ini_bool(launcher_ini, L"Cheats", L"Invincible", 0) ? L"1" : NULL);
     SetEnvironmentVariableW(L"MOHF_INFINITE_AMMO", ini_bool(launcher_ini, L"Cheats", L"InfiniteAmmo", 0) ? L"1" : NULL);
+    SetEnvironmentVariableW(L"MOHF_KIT_VERSION", KIT_VERSION);   /* for the log */
     BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, dir, &si, &pi);
     if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
     if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
@@ -619,6 +628,12 @@ static int play(const wchar_t *args) {
 
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess);
     if (code == 0xC000041Du && clean_shutdown(log)) code = 0;
+    if (code) {
+        char end[80]; snprintf(end, sizeof end, "game ended with an error or was force-closed, exit code 0x%08lX", code);
+        log_end(log, end);
+    } else {
+        log_end(log, "game closed normally");
+    }
     if (code) {
         swprintf(cmd, PATHMAX, L"Medal of Honor: Frontline stopped with an error (exit code 0x%08lX). The details are in\n%ls\n\n"
                                L"If you moved your disc, choose it again with Change disc in the launcher.", code, log);

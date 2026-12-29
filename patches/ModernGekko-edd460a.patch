@@ -11,7 +11,7 @@ index c0548a0..c710db7 100644
          vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
      target_include_directories(moderngekko-run PRIVATE
 diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
-index f9b5405..927edef 100644
+index f9b5405..3260095 100644
 --- a/src/runtime/dolphin_runtime.cpp
 +++ b/src/runtime/dolphin_runtime.cpp
 @@ -9,6 +9,9 @@
@@ -24,7 +24,15 @@ index f9b5405..927edef 100644
  #include "Core/HW/GBACore.h"
  #include "Core/HW/Memmap.h"
  #include "Core/Host.h"
-@@ -65,7 +68,15 @@ std::string FormatWindowTitle(const std::string &title, double fps) {
+@@ -27,6 +30,7 @@
+ #include "VideoCommon/VideoConfig.h"
+ #include "automation_protocol.hpp"
+ #include "dolphin_runtime_internal.hpp"
++#include "session_log.hpp"
+ #include "moderngekko/cpu_state.h"
+ #include "moderngekko/mod_loader.hpp"
+ #include "moderngekko/module_loader.hpp"
+@@ -65,7 +69,15 @@ std::string FormatWindowTitle(const std::string &title, double fps) {
    if (!std::isfinite(fps) || fps < 0.0)
      fps = 0.0;
    const auto now = std::chrono::steady_clock::now();
@@ -41,7 +49,7 @@ index f9b5405..927edef 100644
    const NetPlay::InputWaitTelemetry telemetry =
        NetPlay::NetPlayClient::GetInputWaitTelemetry();
    if (!telemetry.active) {
-@@ -416,6 +427,12 @@ void WriteAutomationStatus(const std::filesystem::path& root, ImplT& impl)
+@@ -416,6 +428,12 @@ void WriteAutomationStatus(const std::filesystem::path& root, ImplT& impl)
      status.fps = perf.GetFPS();
      status.vps = perf.GetVPS();
      status.speed = perf.GetSpeed();
@@ -54,7 +62,7 @@ index f9b5405..927edef 100644
    }
    status.frame_count =
        impl.automation_state.frame_count.load(std::memory_order_relaxed);
-@@ -666,8 +683,14 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+@@ -666,8 +684,14 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
      Config::SetBase(Config::GFX_EFB_SCALE,
                      *impl->config.graphics.internal_resolution_scale);
    Config::SetBase(Config::GFX_SHADER_CACHE, true);
@@ -71,7 +79,7 @@ index f9b5405..927edef 100644
    Config::SetBase(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, true);
    const std::vector<std::string> audio_backends =
        AudioCommon::GetSoundBackends();
-@@ -700,11 +723,18 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+@@ -700,11 +724,18 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
      recomp_source = StaticRecompModuleSource::Attached(
          reinterpret_cast<const StaticRecompModuleDesc *>(
              impl->config.module.descriptor));
@@ -95,6 +103,35 @@ index f9b5405..927edef 100644
    jit.SetStaticRecompModuleSource(std::move(recomp_source));
  
    s_runtime_active = true;
+@@ -755,6 +786,7 @@ RuntimeRunResult Runtime::Run() {
+             RuntimeError{RuntimeErrorCode::InvalidState,
+                          "runtime is already running"}};
+ 
++  session_log::Header();
+   std::unique_ptr<BootParameters> boot;
+   {
+     std::lock_guard lock(s_runtime_mutex);
+@@ -803,6 +835,11 @@ RuntimeRunResult Runtime::Run() {
+           AutomationLoop(*this, *m_impl, std::move(stop_token));
+         });
+   }
++  std::jthread log_thread([this](std::stop_token stop_token) {
++    session_log::Watch(std::move(stop_token), [this]() -> std::uint64_t {
++      return m_impl->automation_state.frame_count.load(std::memory_order_relaxed);
++    });
++  });
+   std::jthread title_thread;
+   if (!m_impl->config.headless && m_impl->config.show_fps_in_title) {
+     title_thread = std::jthread([](std::stop_token stop_token) {
+@@ -819,6 +856,8 @@ RuntimeRunResult Runtime::Run() {
+     title_thread.join();
+   m_impl->platform->SaveWindowGeometry();
+   StopAutomation();
++  log_thread.request_stop();
++  log_thread.join();
+   Core::Stop(Core::System::GetInstance());
+   Core::Shutdown(Core::System::GetInstance());
+   m_impl->booted = false;
 diff --git a/src/runtime/game.cpp b/src/runtime/game.cpp
 index 85860a5..2f977d0 100644
 --- a/src/runtime/game.cpp
@@ -213,6 +250,243 @@ index 4b2345f..679baf5 100644
    if (m_impl->patches.contains(address) || m_impl->hooks.contains(address))
      return true;
    return std::ranges::any_of(m_impl->pending_returns,
+diff --git a/src/runtime/session_log.hpp b/src/runtime/session_log.hpp
+new file mode 100644
+index 0000000..6e6b871
+--- /dev/null
++++ b/src/runtime/session_log.hpp
+@@ -0,0 +1,231 @@
++// Local addition: a readable record of one play session on stderr (the launcher's game.log), so a
++// player's report shows which version, PC and settings it came from, how fast the game ran, whether
++// the sound broke up and whether the picture froze. It reads counters the runtime already keeps,
++// once a second on its own thread. No user names or folder paths: players attach this file to
++// public reports.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <functional>
++#include <initializer_list>
++#include <stop_token>
++#include <string>
++#include <thread>
++
++#include <fmt/format.h>
++
++#ifdef _WIN32
++#include <windows.h>
++#include "Common/WindowsRegistry.h"
++#endif
++
++#include "AudioCommon/Mixer.h"
++#include "AudioCommon/SoundStream.h"
++#include "Common/CPUDetect.h"
++#include "Common/Config/Config.h"
++#include "Core/Config/MainSettings.h"
++#include "Core/Core.h"
++#include "Core/CoreTiming.h"
++#include "Core/System.h"
++#include "VideoCommon/PerformanceMetrics.h"
++#include "VideoCommon/VideoConfig.h"
++
++namespace moderngekko::session_log
++{
++using Clock = std::chrono::steady_clock;
++
++inline void Line(const std::string& text)
++{
++  std::fprintf(stderr, "[log] %s\n", text.c_str());
++  std::fflush(stderr);
++}
++
++inline void Header()
++{
++  const char* version = std::getenv("MOHF_KIT_VERSION");
++  Line(fmt::format("game version {}, runtime built {}", version ? version : "unknown", __DATE__));
++#ifdef _WIN32
++  const OSVERSIONINFOW os = WindowsRegistry::GetOSVersion();
++  MEMORYSTATUSEX memory{.dwLength = sizeof(memory)};
++  GlobalMemoryStatusEx(&memory);
++  constexpr double GIB = 1024.0 * 1024.0 * 1024.0;
++  // Windows 11 still calls itself 10.0; the build number tells them apart.
++  Line(fmt::format("Windows {} build {}, memory {:.1f} GB, {:.1f} GB free",
++                   os.dwBuildNumber >= 22000 ? 11 : os.dwMajorVersion, os.dwBuildNumber,
++                   memory.ullTotalPhys / GIB, memory.ullAvailPhys / GIB));
++#endif
++  Line(fmt::format("processor {}, {} threads", cpu_info.model_name,
++                   std::thread::hardware_concurrency()));
++}
++
++inline std::string Settings()
++{
++  const VideoConfig& video = g_ActiveConfig;
++  std::string gpu = g_backend_info.AdapterName;
++  if (gpu.empty() && video.iAdapter >= 0 &&
++      static_cast<std::size_t>(video.iAdapter) < g_backend_info.Adapters.size())
++  {
++    gpu = g_backend_info.Adapters[video.iAdapter];
++  }
++  const auto name = [](int value, std::initializer_list<const char*> names) -> std::string {
++    if (value >= 0 && static_cast<std::size_t>(value) < names.size())
++      return names.begin()[value];
++    return fmt::format("{}", value);
++  };
++  return fmt::format(
++      "graphics {} on {}, resolution {}x, anti-aliasing {}x{}, aspect {}, v-sync {}, "
++      "per-pixel lighting {}, shaders {}; sound {}, accurate audio {}, buffer {} ms, volume {}; "
++      "clock {}",
++      Config::Get(Config::MAIN_GFX_BACKEND), gpu.empty() ? "unknown" : gpu, video.iEFBScale,
++      std::max<u32>(video.iMultisamples, 1), video.bSSAA ? " SSAA" : "",
++      name(static_cast<int>(video.aspect_mode), {"auto", "16:9", "4:3", "stretch"}), video.bVSync ? "on" : "off",
++      video.bEnablePixelLighting ? "on" : "off", name(static_cast<int>(video.iShaderCompilationMode),
++           {"synchronous", "ubershaders", "hybrid ubershaders", "skip drawing"}),
++      Config::Get(Config::MAIN_AUDIO_BACKEND), Config::Get(Config::MAIN_DSP_HLE) ? "off" : "on",
++      Config::Get(Config::MAIN_AUDIO_BUFFER_SIZE),
++      Config::Get(Config::MAIN_AUDIO_MUTED) ? 0 : Config::Get(Config::MAIN_AUDIO_VOLUME),
++      Config::Get(Config::MAIN_OVERCLOCK_ENABLE) ?
++          fmt::format("up to {:g}x", Config::Get(Config::MAIN_OVERCLOCK)) :
++          "1x");
++}
++
++// `frames` counts pictures the game itself has drawn.
++inline void Watch(std::stop_token stop, const std::function<std::uint64_t()>& frames)
++{
++  constexpr int FREEZE_SECONDS = 10;
++  const auto start = Clock::now();
++  const auto seconds = [&] {
++    return static_cast<long long>(
++        std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - start).count());
++  };
++  auto& system = Core::System::GetInstance();
++
++  std::string settings;
++  std::uint64_t last_frame = 0;
++  bool first_picture = false;
++  int warm_up = 3;  // the averages start from nothing
++  int still = 0;
++  s64 still_ticks = 0;
++  u32 gaps_before = 0;
++  bool paused = false;
++
++  struct
++  {
++    int samples = 0, slow = 0, fast_clock = 0;
++    double fps = 0, min_fps = 0, speed = 0, min_speed = 0;
++  } sum;
++
++  const auto read_gaps = [&] {
++    const SoundStream* sound = system.GetSoundStream();
++    return sound ? sound->GetMixer()->GetDMAUnderruns() : 0;
++  };
++  const auto report = [&] {
++    if (sum.samples)
++    {
++      const u32 gaps = read_gaps();
++      Line(fmt::format("{} s: fps {:.0f} (lowest {:.0f}), speed {:.0f}% (lowest {:.0f}%), slow "
++                       "{} of {} s, 2x clock {} s, sound gaps {}",
++                       seconds(), sum.fps / sum.samples, sum.min_fps,
++                       100 * sum.speed / sum.samples, 100 * sum.min_speed, sum.slow, sum.samples,
++                       sum.fast_clock, gaps - gaps_before));
++      gaps_before = gaps;
++    }
++    sum = {};
++  };
++
++  auto next = start;
++  while (!stop.stop_requested())
++  {
++    next += std::chrono::seconds(1);
++    while (!stop.stop_requested() && Clock::now() < next)
++      std::this_thread::sleep_for(std::chrono::milliseconds(50));
++    if (stop.stop_requested())
++      break;
++
++    const Core::State state = Core::GetState(system);
++    if (state != Core::State::Running)
++    {
++      if (state == Core::State::Paused && !paused)
++        Line(fmt::format("{} s: paused", seconds()));
++      paused = state == Core::State::Paused;
++      still = 0;
++      continue;
++    }
++    if (paused)
++    {
++      Line(fmt::format("{} s: resumed", seconds()));
++      paused = false;
++    }
++
++    std::uint64_t frame = frames();
++    if (frame == ~std::uint64_t{0})  // a blank screen before the first picture
++      frame = 0;
++    if (!first_picture)
++    {
++      if (frame == 0)
++      {
++        // Shader preparation reports its own progress (ShaderCache.cpp).
++        if (++still % 30 == 0)
++          Line(fmt::format("{} s: no picture from the game yet", seconds()));
++        continue;
++      }
++      first_picture = true;
++      still = 0;
++      Line(fmt::format("{} s: first picture", seconds()));
++      gaps_before = read_gaps();
++    }
++
++    std::string now = Settings();
++    if (now != settings)
++    {
++      Line((settings.empty() ? "settings: " : "settings changed: ") + now);
++      settings = std::move(now);
++    }
++
++    const s64 ticks = system.GetCoreTiming().GetGlobals().global_timer;
++    if (frame == last_frame)
++    {
++      if (still++ == 0)
++        still_ticks = ticks;
++      if (still == FREEZE_SECONDS)
++      {
++        Line(fmt::format("{} s: no new picture for {} s, the game itself is {}", seconds(), still,
++                         ticks != still_ticks ? "still running" : "stopped too"));
++      }
++      continue;
++    }
++    if (still >= FREEZE_SECONDS)
++      Line(fmt::format("{} s: picture back after {} s", seconds(), still));
++    still = 0;
++    last_frame = frame;
++
++    if (warm_up > 0)
++    {
++      --warm_up;
++      gaps_before = read_gaps();
++      continue;
++    }
++
++    const auto& perf = system.GetPerfMetrics();
++    const double fps = perf.GetFPS(), speed = perf.GetSpeed();
++    sum.min_fps = sum.samples ? std::min(sum.min_fps, fps) : fps;
++    sum.min_speed = sum.samples ? std::min(sum.min_speed, speed) : speed;
++    ++sum.samples;
++    sum.fps += fps;
++    sum.speed += speed;
++    sum.slow += speed < 0.95;
++    sum.fast_clock += system.GetCoreTiming().GetAdaptiveOverclock() > 1.0;
++
++    // Every 30 s for the first five minutes, then every two minutes, to keep the file small.
++    if (sum.samples >= (seconds() <= 300 ? 30 : 120))
++      report();
++  }
++  report();
++  Line(fmt::format("{} s: closing", seconds()));
++}
++}  // namespace moderngekko::session_log
 diff --git a/tools/automation_protocol.cpp b/tools/automation_protocol.cpp
 index 25f4167..93a9a2e 100644
 --- a/tools/automation_protocol.cpp
@@ -319,6 +593,19 @@ index af1c2a5..4b984de 100644
    }
  
    std::cout << "\n[3/6] Collecting raw profiles\n";
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index d6b3569..5933842 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -391,7 +391,7 @@ int RunMain(int argc, char **argv) {
+     return 1;
+   }
+   std::cout << "audio backend: " << created.runtime->GetConfig().audio.backend
+-            << '\n';
++            << std::endl;
+ 
+   std::signal(SIGINT, HandleStopSignal);
+   std::signal(SIGTERM, HandleStopSignal);
 diff --git a/tools/video_menu.cpp b/tools/video_menu.cpp
 new file mode 100644
 index 0000000..f258926
