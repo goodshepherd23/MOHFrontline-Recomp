@@ -29,8 +29,8 @@ Fix 1 -- Gerritt waits for the player (Operation Rapunzel, issue #7)
 
 Fix 2 -- "EXIT TO DESKTOP" in the pause menu
   PauseScr.scr (the same 14719-byte file in all 27 DATA\\<n>\\<n_m>\\level.viv). Adds a third entry to
-  CONTINUE / QUIT. It opens the game's own "Abort Mission?" YES/NO box; YES then sends UI message
-  0x7F01, which kit\\inject.txt turns into closing the game window. See patch_pause_screen below.
+  CONTINUE / QUIT. It opens the game's own YES/NO box, asking "Are you sure?" instead of QUIT's
+  "Abort Mission?"; YES then sends UI message 0x7F01, which kit\\inject.txt turns into closing the game window. See patch_pause_screen below.
 
 Fix 3 -- "ADVANCED VIDEO" in the Options screen
   Options_Main.SCR in DATA\\SHELL\\shell.viv gets a seventh entry and a settings panel. The panel only
@@ -152,6 +152,9 @@ def viv_write(hs, ents, align=64):
 # nEvents, events}; its data block doubles as its script variables. Scripts address the blocks of the
 # other controls by their distance from their own, so the new control can sit at the end of the file.
 EXIT_LABEL, EXIT_MESSAGE = b'EXIT TO DESKTOP', 0x7F01
+EXIT_QUESTION = b'Are you sure?'            # at most 14 characters, like the box's own "Abort Mission?"
+BOX_TITLE = 0x1150 - 0x74                   # the box's title text, as SET_TEXT wants it
+QUIT_STRING, EXIT_STRING = 2, 10            # string objects: "Abort Mission?", and an empty, unused one
 QUIT_X, EXIT_X = 222.0, 346.0               # CONTINUE is at x 37; QUIT was at 511 (640 wide, left-aligned)
 C1, C2, C3, C5 = 0xbfc, 0xcd4, 0xd98, 0xed4  # data of: menu, CONTINUE, QUIT, the YES/NO box
 SET_TEXT, SET_COLOR, PULSE, STOP_PULSE = 0x1972, 0x1993, 0x19c9, 0x1a02    # the file's own subroutines
@@ -213,6 +216,7 @@ def patch_pause_screen(d):
     OBJ = 0x16bc                                              # objects 8 and 9 are empty and unused
     put(OBJ + 8 * 12, u32s(1, size - 1, add(label))); put(OBJ + 9 * 12, u32s(1, size, add(bytes(size))))
     put(new + 0x74, u32s(OBJ + 9 * 12 - (new + 0x74)))
+    put(OBJ + EXIT_STRING * 12, u32s(1, len(EXIT_QUESTION), add(EXIT_QUESTION + b'\0')))
     aux = add(u32s(0xffffffff, 0, new, 0, new)); put(new + 0x64, u32s(aux, aux + 12, aux + 4))
     sub = add(u32s(new + 0x70, 1, add(u32s(0x00070000, new + 0x74))))
     record = u32s(new, 1, add(u32s(sub)), 2, add(u32s(0x8000fffb, 0x1910, 0x8000fffc, 0x1950)))
@@ -244,13 +248,16 @@ def patch_pause_screen(d):
         a.label('column').load(items[1] + x, 2).store(rel + x, 3)
         a.load(items[1] + y, 2).load(items[1] + y, 3).raw(0x2a).load(items[0] + y, 3).raw(0x2b)
         a.store(rel + y, 3).raw(RET)                          # 3-4 players: one step below QUIT
+    def question(a, string):                                  # the box's title
+        return a.raw(0x41).push(string).raw(0x6f).lea(BOX_TITLE - C1, 4).call(SET_TEXT, 3)
     def select(a):                                            # 0x2159: as QUIT does, for the new item
-        a.load(SEL, 2).push(2).raw(EQ).jz(0x2159).if_pressed('end')
+        a.load(SEL, 2).push(2).raw(EQ).jz('quit').if_pressed('end'); question(a, EXIT_STRING)
         a.push(0).store(4, 3).native(0x212, 0).item(STOP_PULSE, rel).color(rel, 0x40)
         a.push(0).raw(0x41).var(0x59, 0, 4).raw(10).store(0, 3)                     # hide the menu
         a.raw(0x41).push(0).raw(0x41).pick(5).push(0x6c).raw(0x25, 0x46)            # leave it ...
         a.pick(4).push(0x6c).raw(0x25).push(1).raw(0x47, 0x42)                      # ... for the box
         a.label('end').raw(RET)
+        question(a.label('quit'), QUIT_STRING).jmp(0x2159)
     def answer(a):                                            # 0x2d39: the box's YES / NO
         a.load(C1 + SEL - C5, 2).push(2).raw(EQ).jz(0x2d39)   # opened by QUIT: unchanged
         a.load(0x70, 2).push(0).raw(EQ).jz(0x2d39)            # NO: back to the menu, unchanged
@@ -379,30 +386,35 @@ def patch_options_screen(d):
 
 # ------------------------------------------------------------------ fixes to one archive member
 class MemberFix:
-    """`undo` holds the original bytes of the in-place edits, so reverting needs no copy of the file."""
-    def __init__(self, name, files, member, size, orig, done, build, undo):
+    """`undo` holds the original bytes of the in-place edits, so reverting needs no copy of the file.
+    `older` are the hashes earlier kit versions left; those are undone first (`undo` covers them too)."""
+    def __init__(self, name, files, member, size, orig, done, build, undo, older=()):
         self.name, self.files, self.member, self.size = name, files, member, size
         self.orig, self.done, self.build, self.undo = orig, done, build, undo
+        self.older = older
+
+    def original(self, d):
+        b = bytearray(d[:self.size])
+        for off, x in self.undo: b[off:off + len(x) // 2] = bytes.fromhex(x)
+        return bytes(b)
 
     def apply(self, viv, want):
         """viv with the member patched (want) or original; None if it is some other file."""
         hs, ents = viv_read(viv)
         e = next((e for e in ents if e[0] == self.member), None)
         if e is None: return None
-        h, (have, goal) = sha(e[1]), (self.orig, self.done) if want else (self.done, self.orig)
+        h, goal = sha(e[1]), self.done if want else self.orig
         if h == goal: return viv
-        if h != have or viv_write(hs, ents) != viv: return None
-        if want: e[1] = self.build(e[1])
-        else:
-            b = bytearray(e[1][:self.size])
-            for off, x in self.undo: b[off:off + len(x) // 2] = bytes.fromhex(x)
-            e[1] = bytes(b)
+        if h not in (self.orig, self.done, *self.older) or viv_write(hs, ents) != viv: return None
+        if h != self.orig: e[1] = self.original(e[1])
+        if want: e[1] = self.build(e[1]) if sha(e[1]) == self.orig else b''
         return viv_write(hs, ents) if sha(e[1]) == goal else None
 
 
 PAUSE_FIX = MemberFix(
     'EXIT TO DESKTOP in the pause menu', r'DATA\*\*\level.viv', b'PauseScr.scr', 14719,
-    '56bb72d5c8e21e4a61fc019b55e4e58d00fd5fd70e67eb98abef30ad0735e03e', '4b8e20e390792fc1bbd53bb1ec27280643859f7daca70b42296e6c9e6acad74d', patch_pause_screen, [(0x3, '1000000030'), (0x18f, '03000003c0'), (0x536, '2d39'), (0x53e, '2d39'), (0xda1, 'ff80'), (0x1723, '0000001848'), (0x172f, '000000184c'), (0x1b2b, '2244'), (0x1c24, '02'), (0x1c50, '1c6e'), (0x1cf2, '5500000074ff')])
+    '56bb72d5c8e21e4a61fc019b55e4e58d00fd5fd70e67eb98abef30ad0735e03e', '86666a8d7e1cac10e759973b1cf303586b5964a278d3749b72cc2186d628596e', patch_pause_screen, [(0x3, '1000000030'), (0x18f, '03000003c0'), (0x536, '2d39'), (0x53e, '2d39'), (0xda1, 'ff80'), (0x1723, '0000001848'), (0x172f, '000000184c'), (0x1738, '0000000000001850'), (0x1b2b, '2244'), (0x1c24, '02'), (0x1c50, '1c6e'), (0x1cf2, '5500000074ff')],
+    older=('4b8e20e390792fc1bbd53bb1ec27280643859f7daca70b42296e6c9e6acad74d',))     # v0.3.0 to v0.3.7: asked "Abort Mission?"
 OPTIONS_FIX = MemberFix(
     'ADVANCED VIDEO in the Options screen', r'DATA\SHELL\shell.viv', b'Options_Main.SCR', 15657,
     '6b64c6244d7b12503fc9a7e7f116d781f292173f5deab11da85c70761703d365', '9ac472caf60be5926d3d15a41b3dc64baa39c263715d2a9881ed3e3f0b7ace18', patch_options_screen, [(0x3, '1700000030'), (0x210b, '00000021a4'), (0x391f, '05'), (0x3932, '05'), (0x3947, '5500000074ff'), (0x3c4e, '3b68'), (0x3cbb, '3ae5')])
