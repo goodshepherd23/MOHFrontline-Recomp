@@ -608,7 +608,7 @@ index d6b3569..5933842 100644
    std::signal(SIGTERM, HandleStopSignal);
 diff --git a/tools/video_menu.cpp b/tools/video_menu.cpp
 new file mode 100644
-index 0000000..f258926
+index 0000000..34b109e
 --- /dev/null
 +++ b/tools/video_menu.cpp
 @@ -0,0 +1,366 @@
@@ -785,7 +785,7 @@ index 0000000..f258926
 +int BackendIndex()
 +{
 +  wchar_t value[32];
-+  GetPrivateProfileStringW(L"Video", L"backend", L"D3D11", value, int(std::size(value)),
++  GetPrivateProfileStringW(L"Video", L"backend", L"Vulkan", value, int(std::size(value)),
 +                           ConfigIni().c_str());
 +  for (int i = 0; i < int(std::size(BACKENDS)); ++i)
 +  {

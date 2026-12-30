@@ -899,10 +899,160 @@ index 7b3d845..c105f7c 100644
    if (ea == 0)
      std::fprintf(stderr, "[zero-access] write size=%u guest_pc=%08x ppc_pc=%08x lr=%08x\n", size,
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
-index d91ec2d..18333ac 100644
+index d91ec2d..604c61d 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
 +++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
-@@ -177,9 +177,7 @@ void StaticRecompCore::Run()
+@@ -12,6 +12,9 @@
+ #include "Core/Config/ConfigManager.h"
+ #include "Core/HW/SystemTimers.h"
+ 
++#include <algorithm>
++#include <bit>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <memory>
+@@ -46,6 +49,108 @@ FilePtr OpenDispatchTrace()
+   }
+   return file;
+ }
++
++// MOHF (GMFE69), MOHF_AIM_SIGHTS=1 (the launcher's checkbox): aim down the sights instead of only zooming.
++//
++// The game keeps where each first-person gun sits (position, then rotation) in the weapon object.
++// Only the gun's creation writes it and only UpdateWeaponTransforms reads it, so it is ours to move.
++// The slide follows the game's own zoom (field of view), which keeps gun and view in step and needs
++// no clock or state here: the gun's place is worked out afresh from the numbers below every frame.
++//
++// Direct calls inside the module never reach the dispatcher, but returns from indirect calls do, so
++// both places below are such a return.
++// CPlayerWeaponObject::UpdateWeaponTransforms (r30 = the gun): about to read where the gun sits.
++constexpr u32 MOHF_BEFORE_GUN_PLACED = 0x800A88ACu;
++// CPlayerObject::Draw (r27 = the player's gun): about to draw the crosshair, and just after it.
++constexpr u32 MOHF_BEFORE_CROSSHAIR = 0x800A5414u;
++constexpr u32 MOHF_AFTER_CROSSHAIR = 0x800A54E4u;
++
++struct AdsGun
++{
++  float rest[6];  // as the game's level data has it: x y z, rotation x y z
++  float move[6];  // added when fully aimed
++};
++
++// Every gun with a plain zoom. The scoped rifles keep their scope view, and the bazooka's zoom does
++// not change the view, so there is nothing for the slide to follow.
++constexpr AdsGun ADS_GUNS[] = {
++    // M1 Garand
++    {{-0.025885f, -0.745299f, -0.058364f, -0.051038f, -0.002198f, 0.189255f},
++     {-0.106f, 0.0f, 0.061f, 0.004f, 0.0f, 0.0564f}},
++    // Colt .45
++    {{-0.124053f, -1.226124f, 0.029792f, -3.201450f, 3.087889f, 3.157982f},
++     {-0.149f, 0.0f, 0.1f, 0.09f, 0.0f, 0.1405f}},
++    // Walther P38
++    {{-0.109402f, -1.170936f, 0.010256f, -3.212196f, 3.087889f, 3.142109f},
++     {-0.172f, 0.0f, 0.135f, 0.136f, 0.0f, 0.158f}},
++    // Silenced Pistol
++    {{-0.152381f, -1.154818f, 0.024664f, -3.160181f, 3.087889f, 3.230994f},
++     {-0.125f, 0.0f, 0.112f, 0.075f, 0.0f, 0.0595f}},
++    // MP-40
++    {{-0.023687f, -0.926007f, -0.135287f, -0.073260f, 0.000000f, 0.180709f},
++     {-0.138f, 0.0f, 0.074f, 0.044f, 0.0f, 0.065f}},
++    // Thompson
++    {{-0.050794f, -0.820263f, -0.101099f, -3.145282f, 3.087889f, 3.341614f},
++     {-0.109f, 0.0f, 0.05f, -0.036f, 0.0f, 0.046f}},
++    // STG-44
++    {{-0.052991f, -0.925030f, -0.137241f, -3.212196f, 3.087889f, 3.330146f},
++     {-0.106f, 0.0f, 0.045f, 0.028f, 0.0f, 0.06f}},
++    // B.A.R.
++    {{-0.052991f, -0.842734f, -0.137241f, -3.212196f, 3.087889f, 3.319401f},
++     {-0.108f, 0.0f, 0.066f, 0.041f, 0.0f, 0.067f}},
++    // Shotgun
++    {{-0.005617f, -0.836630f, -0.066911f, -0.043223f, 0.000000f, 0.208303f},
++     {-0.119f, 0.0f, 0.072f, -0.005f, 0.0f, 0.039f}},
++};
++
++// Moves the gun if asked, and returns how far it is into its sights: 0 = at rest (or not a gun
++// listed above), 1 = fully aimed.
++float AimDownSights(u8* ram, u32 ram_size, u32 weapon, bool move_gun)
++{
++  const auto valid = [ram_size](u32 ea) {
++    return ea >= 0x80000000u && ea - 0x80000000u < ram_size - 0x4000u;
++  };
++  const auto read = [ram](u32 ea) {
++    const u8* b = ram + (ea & 0x01FFFFFFu);
++    return u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | b[3];
++  };
++  const auto readf = [&](u32 ea) { return std::bit_cast<float>(read(ea)); };
++  if (!valid(weapon))
++    return 0.0f;
++  const u32 player = read(weapon + 0x30E0u);
++  if (!valid(player))
++    return 0.0f;
++
++  constexpr u32 OFFSETS[6] = {0x30F8u, 0x30FCu, 0x3100u, 0x3108u, 0x310Cu, 0x3110u};
++  for (const AdsGun& gun : ADS_GUNS)
++  {
++    // This gun, if what is there now lies somewhere between "at rest" and "aimed".
++    const float along = std::clamp((readf(weapon + OFFSETS[0]) - gun.rest[0]) / gun.move[0], 0.0f, 1.0f);
++    bool match = true;
++    for (int i = 0; i < 6 && match; ++i)
++      match = std::abs(readf(weapon + OFFSETS[i]) - (gun.rest[i] + along * gun.move[i])) < 0.0005f;
++    if (!match)
++      continue;
++
++    constexpr float REST_FOV = 35.0f;
++    const float zoom_fov = readf(weapon + 0x3184u);
++    if (!(zoom_fov > 1.0f && zoom_fov < REST_FOV - 1.0f))
++      return 0.0f;
++    float t = std::clamp((REST_FOV - readf(player + 0x42Cu)) / (REST_FOV - zoom_fov), 0.0f, 1.0f);
++    t = t * t * (3.0f - 2.0f * t);
++    for (int i = 0; i < 6 && move_gun; ++i)
++    {
++      const u32 v = std::bit_cast<u32>(gun.rest[i] + t * gun.move[i]);
++      u8* b = ram + ((weapon + OFFSETS[i]) & 0x01FFFFFFu);
++      b[0] = u8(v >> 24);
++      b[1] = u8(v >> 16);
++      b[2] = u8(v >> 8);
++      b[3] = u8(v);
++    }
++    return t;
++  }
++  return 0.0f;
++}
+ }
+ 
+ void StaticRecompCore::Run()
+@@ -117,6 +222,11 @@ void StaticRecompCore::Run()
+     return;
+   }
+ 
++  // 0 = off.
++  const char* ads_env = std::getenv("MOHF_AIM_SIGHTS");
++  const u32 ads_pc = ads_env && ads_env[0] == '1' && (initial_game_id.empty() || initial_game_id == "GMFE69") ?
++                         MOHF_BEFORE_GUN_PLACED :
++                         0u;
+   while (*state_ptr == CPU::State::Running)
+   {
+     core_timing.Advance();
+@@ -150,6 +260,18 @@ void StaticRecompCore::Run()
+ 
+           if (m_collect_dispatch_samples && (m_native_dispatches & 4095u) == 0)
+             ++m_dispatch_samples[m_guest.pc];
++          if (ads_pc != 0)
++          {
++            if (m_guest.pc == ads_pc)
++            {
++              AimDownSights(m_guest.ram, m_guest.ram_size, m_guest.gpr[30], true);
++            }
++            else if (m_guest.pc == MOHF_BEFORE_CROSSHAIR &&
++                     AimDownSights(m_guest.ram, m_guest.ram_size, m_guest.gpr[27], false) > 0.3f)
++            {
++              m_guest.pc = MOHF_AFTER_CROSSHAIR;  // the sights replace the crosshair
++            }
++          }
+           const u32 runtime_dispatch_address = m_guest.pc;
+           u32 linked_dispatch_address = runtime_dispatch_address;
+           if (m_has_rel_modules)
+@@ -177,9 +299,7 @@ void StaticRecompCore::Run()
            const u64 effective_charge = static_cast<u64>(charge > 0 ? charge : 1);
            ppc.downcount -= static_cast<int>(effective_charge);
            m_charged_cycles += effective_charge;

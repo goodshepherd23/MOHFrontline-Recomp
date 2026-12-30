@@ -479,7 +479,7 @@ def setup(a, root, data):
     # Rapunzel, issue #7; EXIT TO DESKTOP in the pause menu; ADVANCED VIDEO in Options; Xbox button
     # prompts); it only touches files that match the original disc and keeps a backup in
     # game\data-patch-backup. A linked extracted disc is yours, so it is left alone.
-    # MOHFrontline.exe runs this setup again (no rebuild) while game\.data-patch-3 is missing.
+    # MOHFrontline.exe runs this setup again (no rebuild) while game\.data-patch-4 is missing.
     # It stays missing when a file could not be read or written (exit code 3), so the next start tries again.
     step('Game-data fixes')
     code = 0
@@ -490,9 +490,9 @@ def setup(a, root, data):
         if code:
             say('A game-data fix was not applied (see above); the game runs without it.', YELLOW)
     if code == 3:
-        remove(join(game, '.data-patch-3'))
+        remove(join(game, '.data-patch-4'))
     else:
-        write_text(join(game, '.data-patch-3'),
+        write_text(join(game, '.data-patch-4'),
                    'Gerritt waits for the player (issue #7), Exit to Desktop, Advanced Video, Xbox button prompts')
 
     dll, stamp = join(module, 'gGMFE69_recomp.dll'), join(module, '.kit-build')

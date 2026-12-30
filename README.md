@@ -2,6 +2,10 @@
 
 A native Windows build of **Medal of Honor: Frontline** (GameCube, USA), made from your own disc.
 
+> **New in v0.3.8:** **Aim down the sights** (a checkbox in the settings window, off by default): nine guns come up
+> to their sights when you aim, and the crosshair is hidden. **Vulkan** is the default graphics option for new
+> installs; yours is kept. EXIT TO DESKTOP asks "Are you sure?". No rebuild needed.
+>
 > **New in v0.3.0:** **ADVANCED VIDEO** in the game's own Options screen, **EXIT TO DESKTOP** in the
 > pause menu, and [cheats](#cheats) (everything unlocked, invincibility, infinite ammo) in the settings window.
 > The cheats are off until you tick them there. The menus show Xbox buttons. The first start after updating
@@ -59,12 +63,15 @@ After that, a settings window opens before each start:
 
 - **Resolution:** the game's own 640 x 528 (fastest), or 2x / 3x / 4x for a sharp picture on a 1080p, 1440p
   or 4K screen (5x to 8x for very strong GPUs). The window itself always fills your screen; this sets how detailed the 3D picture is.
-- **Graphics:** Direct3D 11 (recommended), Vulkan or OpenGL.
+- **Graphics:** Vulkan (recommended), Direct3D 11 or OpenGL.
 - **Fullscreen** (borderless, the whole screen), **Widescreen** and **Show speed in the title bar**.
 - **Accurate audio:** Dolphin's DSP LLE, on by default. The faster HLE drops sound effects in this game. Untick it for a few percent more speed.
 - **Sound output** (v0.2.6): **Standard** (Windows' default output, as before), or
   [OpenAL Soft](https://github.com/kcat/openal-soft) for **headphones** (HRTF 3D surround) or
   **speakers** (stereo, 5.1 or 7.1, whatever Windows reports). See [Surround sound](#surround-sound-openal-soft).
+- **Aim down the sights:** aiming raises the gun to its sights and hides the crosshair, instead of only zooming in.
+  Off by default. The M1 Garand, Colt .45, Silenced Pistol,
+  Walther P38, MP-40, Thompson, STG-44, B.A.R. and Shotgun have it. The scoped rifles keep their scope.
 - **Mouse sensitivity:** how fast the mouse turns the view (1 to 10, default 5). Every step is 1.5 times
   faster than before, after players found the default sluggish; the old default is about 3 now.
 - **Cheats:** see [Cheats](#cheats).
@@ -139,7 +146,7 @@ first time you see it.
 ### Exit to Desktop
 
 The pause menu has a third entry, **EXIT TO DESKTOP**, to the right of QUIT (below it in 3 and 4
-player split screen). It asks first, and closes the game without
+player split screen). It asks "Are you sure?" first, and closes the game without
 saving the current mission.
 
 ### Cheats
@@ -298,7 +305,7 @@ package from python.org, unmodified (its licence is `kit\python\LICENSE.txt`); i
 | Project | Commit | Local changes |
 |---|---|---|
 | [ExpansionPak/ModernGekko](https://github.com/ExpansionPak/ModernGekko) | `edd460a` | `patches/ModernGekko-edd460a.patch`: D3D11 backend option, speed in the title bar, PGO run fix, no mod-hook hash lookups when no mods are loaded, cached game-file hashes (start-up in seconds instead of minutes after the first run), no mod host-call hooks when no mods are loaded, a shader compilation mode set in GFX.ini is kept, the settings behind the in-game Advanced Video screen (`tools/video_menu.cpp`) |
-| [ExpansionPak/RecompCore](https://github.com/ExpansionPak/RecompCore) (Dolphin fork, `vendor/dolphin`) | `10f7ac4` | `patches/RecompCore-10f7ac4.patch`: `ppc_native_region_available` stub, command FIFO fields on separate cache lines (less CPU/GPU thread contention), a leaner gather-pipe write path for the game's graphics commands, game window: mouse kept in the window (LockCursor), F5/F9 quick save/load, Tab fast-forward, Esc no longer quits, real borderless fullscreen at start without the sunken window edge, `[DSP] DSPThread` honoured instead of chosen from the core count, no crash or hang when the window closes, ubershaders are not rebuilt when they are not used, anisotropic filtering for 3D scenes while manual texture sampling is on |
+| [ExpansionPak/RecompCore](https://github.com/ExpansionPak/RecompCore) (Dolphin fork, `vendor/dolphin`) | `10f7ac4` | `patches/RecompCore-10f7ac4.patch`: `ppc_native_region_available` stub, command FIFO fields on separate cache lines (less CPU/GPU thread contention), a leaner gather-pipe write path for the game's graphics commands, game window: mouse kept in the window (LockCursor), F5/F9 quick save/load, Tab fast-forward, Esc no longer quits, real borderless fullscreen at start without the sunken window edge, `[DSP] DSPThread` honoured instead of chosen from the core count, no crash or hang when the window closes, ubershaders are not rebuilt when they are not used, anisotropic filtering for 3D scenes while manual texture sampling is on, aiming down the sights |
 | [ExpansionPak/DolRecomp](https://github.com/ExpansionPak/DolRecomp) (`vendor/dolphin/DolRecomp`) | `1bec355` | `patches/DolRecomp-1bec355.patch`: direct cross-chunk calls enabled, fast floating point, env defaults, sparse chunk entries (`DOLRECOMP_C_SPARSE_ENTRIES=1`), C injections at guest addresses (`DOLRECOMP_C_INJECT`, see `kit\inject.txt`) |
 
 These were built with Visual Studio 2026 (MSVC 14.52; `dolrecomp.exe` and the time-zone shim with 14.51), Release with whole-program optimization
